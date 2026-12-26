@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Navy splash background with the logo mark, shown while the app opens. -->
+    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash</item>
+        <item name="android:statusBarColor">#0b2a5b</item>
+        <item name="android:navigationBarColor">#0b2a5b</item>
+    </style>
+</resources>

@@ -1,0 +1,368 @@
+import {useEffect,useMemo,useRef,useState} from 'react';import {useTranslation} from 'react-i18next';import {useQuery} from '@tanstack/react-query';import {useSearchParams} from 'react-router-dom';
+import {useForm} from 'react-hook-form';import {zodResolver} from '@hookform/resolvers/zod';import {z} from 'zod';
+import {DndContext,closestCenter} from '@dnd-kit/core';import {SortableContext,useSortable,rectSortingStrategy,arrayMove} from '@dnd-kit/sortable';import {CSS} from '@dnd-kit/utilities';
+import Cropper from 'react-easy-crop';import {motion,useReducedMotion} from 'framer-motion';
+import {Link2,ClipboardPaste,Upload,PencilLine,Bookmark,ScanText,Check,X,Star,Trash2,RotateCw,Crop,Camera,Download,Share2,MessageCircle,ChevronUp,ChevronDown,GripVertical,Sparkles,RefreshCw,Loader2,AlertTriangle} from 'lucide-react';
+import {api,errToast,pollJob} from '../lib/api';import {useStore,draftDb} from '../lib/store';import {asArray,fieldVal,downloadBlob,fmtNum} from '../lib/utils';import {Modal,Skeleton,Empty} from '../components/ui';
+import {ContactControls,ProfileHint,defaultContactVisibility,normalizeContactVisibility,normalizeQrTarget} from '../components/contact';
+import {PropertyLinkBox,PasteTextSummary,TemplatePicker,PropertyStylePreview} from '../components/setup';
+import {normalizeTemplates,validatePropertyLink,DEFAULT_TEMPLATE_ID} from '../lib/setup';
+import {SlideViewer} from '../components/slides';
+import {AuthImg,useAuthImageUrl} from '../components/authimg';
+import {ExtractionResultPanel,BookmarkletPanel,type AlternativeKind} from '../components/extraction';
+import {FieldCards} from '../components/fields';
+import {AiCleanCard,BrochureCleanToggle,ImageCleanPanel,emptyCleanState,type CleanUiState} from '../components/clean';
+import {CheckerSection,CheckerStatusChip,ReplaceOriginalPanel,TeachLogoPanel} from '../components/checker';
+import {filterImages,type CheckerFilter} from '../lib/checker';
+import {ScreenshotOcrPanel} from '../components/ocr';
+import {normalizeExtraction,failureMeta,canGoToStep,mapLegacyStep,CREATE_STEPS,draftKeyFor,initialEditColorsFont,detectPasteKind,parseImageUploadResult,captureRequest,parseCapture,validateCaptureMessage,fieldStateCounts,flaggedCount,cleanDisplayUrl,type Capture} from '../lib/repair';
+
+// Four plain steps: Add property → Check details → Choose design → Download.
+// Check details holds the field checks, the photos (with logo cleaning) and
+// the company-details step; Choose design holds the style picker plus the
+// preview & edit controls.
+const BLOCKS=['cover','hero','stats','overview','specs','features','description','gallery','map','qr','contact'];
+const BLOCK_LABEL:Record<string,string>={cover:'blockCover',hero:'blockHero',stats:'blockStats',overview:'blockOverview',specs:'blockSpecs',features:'blockFeatures',description:'blockDescription',gallery:'blockGallery',map:'blockMap',qr:'blockQr',contact:'blockContact'};
+const FONTS=['Inter','Montserrat','Playfair Display','Cormorant Garamond','Poppins','Anton','Space Grotesk','JetBrains Mono','Caveat','Archivo Black','Noto Nastaliq Urdu'];
+const DEFAULT_EDIT={title_override:'',description_override:'',footer:'',footer_override:'',tagline_override:'',contact_visibility:defaultContactVisibility(),qr_target:'whatsapp',font:'',bleed:false,colors:{primary:'',secondary:'',accent:''}};
+const manualSchema=z.object({title:z.string().min(3,'title'),category:z.string().optional(),purpose:z.string().optional(),price_amount:z.string().optional(),price_currency:z.string().optional(),city:z.string().optional(),area_name:z.string().optional(),address:z.string().optional(),area_value:z.string().optional(),area_unit:z.string().optional(),bedrooms:z.string().optional(),bathrooms:z.string().optional(),floors:z.string().optional(),parking:z.string().optional(),kitchens:z.string().optional(),lounges:z.string().optional(),drawing_rooms:z.string().optional(),servant_rooms:z.string().optional(),description_clean:z.string().optional()});
+const BUSY_LABEL:Record<string,string>={extract:'readingLink',paste:'readingText',html:'readingText',capture:'readingText',manual:'workingNow',img:'uploadingPhotos',ai:'workingNow',brand:'workingNow',apply:'workingNow',preview:'makingPreview',regen:'makingPreview',save:'workingNow',rot:'workingNow',crop:'workingNow',final:'workingNow'};
+
+function SortableImg({img,children}:{img:any;children:React.ReactNode}){const{attributes,listeners,setNodeRef,transform,transition}=useSortable({id:String(img.id)});
+ return(<div ref={setNodeRef} style={{transform:CSS.Transform.toString(transform),transition}} className="card !p-3">
+ <button {...attributes} {...listeners} aria-label={useTranslation().t('dragReorder')} className="min-h-[44px] min-w-[44px] grid place-items-center text-slate-400 cursor-grab"><GripVertical/></button>{children}</div>)}
+
+function BusyBanner({label,job,onCancel}:{label:string;job:any;onCancel?:()=>void}){const{t}=useTranslation();
+ return(<div className="card mt-3" role="status" aria-live="polite">
+  <p className="font-bold flex items-center gap-2"><Loader2 size={18} className="animate-spin" aria-hidden/>{label}{job?.message?` — ${job.message}`:''}</p>
+  <div className="h-2.5 rounded bg-slate-200 dark:bg-slate-700 mt-2" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={job&&job.progress?Math.min(100,job.progress):undefined} aria-label={label}>
+  <div className={`h-full rounded bg-brand-600 transition-all ${job?'':'animate-pulse'}`} style={{width:`${job&&job.progress?Math.min(100,job.progress):45}%`}}/></div>
+  <p className="text-xs text-slate-500 mt-1.5">{t('jobProgress')}</p>
+  {job?.id&&onCancel&&<button className="btn2 mt-2" onClick={onCancel}>{t('cancelJob')}</button>}</div>)}
+
+export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s.toast);const online=useStore(s=>s.online);const user=useStore(s=>s.user);const uiLang=useStore(s=>s.lang);const reduce=useReducedMotion();const draftKey=draftKeyFor(user);
+ const[sp]=useSearchParams();const[step,setStep]=useState(0);const[tab,setTab]=useState(['paste','upload','manual','bookmarklet','screenshot'].includes(sp.get('mode')||'')?sp.get('mode')!:'url');const[url,setUrl]=useState(localStorage.getItem('app_shared_url')||'');
+ const[paste,setPaste]=useState('');const[pasteKind,setPasteKind]=useState<'text'|'html'>('text');const[pasteDetected,setPasteDetected]=useState('');const[busy,setBusy]=useState('');const[job,setJob]=useState<any>(null);const[meta,setMeta]=useState<any>(null);const[failure,setFailure]=useState<any>(null);const[imageErrors,setImageErrors]=useState<string[]>([]);const[uploadName,setUploadName]=useState('');const[editCustom,setEditCustom]=useState({colors:false,font:false});const busyRef=useRef('');const renderedKeyRef=useRef('');
+ const[property,setProperty]=useState<any>(null);const[attested,setAttested]=useState(false);
+ const[profileId,setProfileId]=useState<any>('');const[templateId,setTemplateId]=useState(localStorage.getItem('app_template')||'');
+ const[layout,setLayout]=useState('a4');const[lang,setLang]=useState('en');const[changes,setChanges]=useState<any[]>([]);const[selChanges,setSelChanges]=useState<string[]>([]);
+ const[sourceCredit,setSourceCredit]=useState(true);const[brochure,setBrochure]=useState<any>(null);const[pages,setPages]=useState<any[]>([]);
+ const[blocks,setBlocks]=useState<string[]>(BLOCKS);const[edit,setEdit]=useState<any>(DEFAULT_EDIT);
+ const[autoCleanAll,setAutoCleanAll]=useState(true);const[cleanState,setCleanState]=useState<CleanUiState>(emptyCleanState());
+ const[previewVersion,setPreviewVersion]=useState(0);const pendingStyleRef=useRef<any>(null);const autoPreviewRef=useRef('');
+ const[checkerFilter,setCheckerFilter]=useState<CheckerFilter>('all');const[enhancePhotos,setEnhancePhotos]=useState(false);const[enhanceNote,setEnhanceNote]=useState('');
+ const[cropImg,setCropImg]=useState<any>(null);const[crop,setCrop]=useState({x:0,y:0});const[zoom,setZoom]=useState(1);const[cropArea,setCropArea]=useState<any>(null);
+ const fileRef=useRef<HTMLInputElement>(null);const htmlRef=useRef<HTMLInputElement>(null);const lastSavedRef=useRef('');const[saveState,setSaveState]=useState('');
+ const profiles=useQuery({queryKey:['profiles'],queryFn:()=>api('/profiles')});const profileList=asArray(profiles.data);
+ const templatesQ=useQuery({queryKey:['templates'],queryFn:()=>api('/templates')});
+ const templateList=normalizeTemplates(templatesQ.data);
+ useEffect(()=>{if(profileList[0]&&!profileId)setProfileId(profileList[0].id)},[profiles.data]); // eslint-disable-line
+ useEffect(()=>{if(!templateList.length)return;if(templateId&&templateList.some(x=>x.id===templateId))return;
+  const fromProfile=profileList[0]?.default_template;
+  const pick=[fromProfile,localStorage.getItem('app_template'),DEFAULT_TEMPLATE_ID].find(id=>id&&templateList.some(x=>x.id===id))||templateList[0]?.id;
+  if(pick&&pick!==templateId)setTemplateId(pick)},[templatesQ.data,profiles.data,templateId]); // eslint-disable-line
+ useEffect(()=>{draftDb.load(draftKey).then(async d=>{if(d?.property?.id){try{const fresh=await api('/properties/'+d.property.id);d={...d,property:fresh}}catch{await draftDb.clear(draftKey);return}}if(d?.property){setProperty(d.property);setAttested(!!d.attested);setMeta(d.meta||normalizeExtraction(d.property,d.method||''));const s=mapLegacyStep(d.step||1);setStep(canGoToStep(s,true,!!d.attested)?s:1);if(d.templateId)setTemplateId(d.templateId);setLayout(d.layout||'a4');setLang(d.lang||uiLang||'en');if(d.profileId)setProfileId(d.profileId);if(d.brochureId)setBrochure({id:d.brochureId});if(d.changes)setChanges(d.changes);if(d.selChanges)setSelChanges(d.selChanges);if(d.sourceCredit!=null)setSourceCredit(d.sourceCredit);if(d.editCustom)setEditCustom(d.editCustom);if(d.autoCleanAll!=null)setAutoCleanAll(d.autoCleanAll);if(d.enhancePhotos!=null)setEnhancePhotos(d.enhancePhotos);if(d.cleanState)setCleanState({...d.cleanState,unavailable:false});if(d.edit)setEdit({...DEFAULT_EDIT,...d.edit,contact_visibility:normalizeContactVisibility(d.edit.contact_visibility),qr_target:normalizeQrTarget(d.edit.qr_target),footer_override:d.edit.footer_override??d.edit.footer??'',tagline_override:d.edit.tagline_override??''});if(d.blocks)setBlocks(d.blocks)}})},[draftKey]); // eslint-disable-line
+ useEffect(()=>{if(property)draftDb.save(draftKey,{step,property,templateId,layout,lang,edit,blocks,attested,meta,profileId,brochureId:brochure?.id||null,changes,selChanges,sourceCredit,editCustom,autoCleanAll,cleanState,enhancePhotos})},[draftKey,step,property,templateId,layout,lang,edit,blocks,attested,meta,profileId,brochure?.id,changes,selChanges,sourceCredit,editCustom,autoCleanAll,cleanState,enhancePhotos]);
+ const manual=useForm({resolver:zodResolver(manualSchema),defaultValues:{} as any});
+ const run=async(label:string,fn:()=>Promise<void>,extract?:{method:string;url?:string})=>{if(busyRef.current)return;busyRef.current=label;setBusy(label);try{await fn()}catch(e){if(extract)setFailure(failureMeta(e,extract.method,extract.url||url));errToast(e)}finally{busyRef.current='';setBusy('');setJob(null)}};
+ const freshEdit=()=>{const tplNow=templateList.find(x=>x.id===templateId)||templateList[0];const prof=profileList.find((x:any)=>String(x.id)===String(profileId))||profileList[0];const cf=initialEditColorsFont(tplNow,prof);return{...DEFAULT_EDIT,contact_visibility:defaultContactVisibility(),colors:cf.colors,font:cf.font}};
+ const gotProperty=(p:any,method='')=>{const prop=p?.property||p;const m=normalizeExtraction(p,method);setProperty(prop);setMeta(m);setFailure(null);setAttested(false);setBrochure(null);setPages([]);renderedKeyRef.current='';setChanges([]);setSelChanges([]);setBlocks(BLOCKS);setEditCustom({colors:false,font:false});setEdit(freshEdit());setSourceCredit(true);setImageErrors([]);setAutoCleanAll(true);setCleanState(emptyCleanState());setStep(1);toast(t('saved'),'ok')};
+ const discardDraft=async()=>{if(!confirm(t('discardDraftConfirm')))return;await draftDb.clear(draftKey);await draftDb.clear('create_draft');localStorage.removeItem('app_shared_url');setProperty(null);setMeta(null);setFailure(null);setAttested(false);setBrochure(null);setPages([]);setChanges([]);setSelChanges([]);setBlocks(BLOCKS);setEdit(freshEdit());setEditCustom({colors:false,font:false});setAutoCleanAll(true);setCleanState(emptyCleanState());setStep(0);setTab('url')};
+ const extractUrl=(link?:string)=>run('extract',async()=>{const check=validatePropertyLink(link||url);
+   if(!check.ok)throw new Error(t(check.error==='notHttp'?'linkNotHttp':check.error==='empty'?'linkEmpty':'linkInvalid'));
+   setUrl(check.url);localStorage.removeItem('app_shared_url');
+   const d=await api('/extract/url',{method:'POST',body:JSON.stringify({url:check.url})});
+   if(d.property)return gotProperty(d,'url');const j=await pollJob(d.job_id,setJob);const p=await api('/properties/'+j.property_id);gotProperty({...p,extraction:j.extraction||p.extraction},'url')},{method:'url',url:link||url});
+ const doPaste=(content?:string,kind?:'text'|'html')=>run('paste',async()=>gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:content??paste,kind:kind??pasteKind,source_url:url||undefined})}),'paste'),{method:'paste',url});
+ const uploadHtml=(f:File)=>{setUploadName(`${f.name} (${Math.round(f.size/1024)} KB)`);return run('html',async()=>{if(/\.json$/i.test(f.name)){return importCaptureInner(parseCapture(await f.text()))}const fd=new FormData();fd.append('file',f);if(url)fd.append('source_url',url);gotProperty(await api('/extract/upload-html',{method:'POST',body:fd}),'upload')},{method:'upload',url})};
+ const importCaptureInner=async(c:Capture)=>{try{gotProperty(await api('/extract/capture',{method:'POST',body:JSON.stringify(captureRequest(c))}),'capture')}
+  catch(e:any){if(e?.status!==404&&e?.status!==405)throw e;
+   gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:c.html||c.text||c.title,kind:c.html?'html':'text',source_url:c.source_url||undefined})}),'capture')}};
+ const importCapture=(c:Capture)=>run('capture',async()=>importCaptureInner(c),{method:'capture',url:c.source_url});
+ // One-click capture: the bookmarklet on the listing page hands the
+ // collected page to this tab; import it with the signed-in session.
+ const captureIdsRef=useRef<Set<string>>(new Set());
+ useEffect(()=>{const onMsg=(e:MessageEvent)=>{
+   const msg=validateCaptureMessage(e);
+   if(!msg)return;
+   const ack=()=>{try{(e.source as Window|null)?.postMessage({type:'brochure-capture-ack',id:msg.id},e.origin)}catch{}};
+   // Re-posts of an already-imported capture: ack again, import once.
+   if(msg.id&&captureIdsRef.current.has(msg.id)){ack();return}
+   // Busy with something else: do not ack — the bookmarklet keeps
+   // re-posting and finally falls back to the capture file, so the
+   // capture is never silently lost behind a false success.
+   if(busyRef.current)return;
+   try{const capture=parseCapture(msg.payload);
+    if(msg.id)captureIdsRef.current.add(msg.id);
+    ack();importCapture(capture)}
+   catch{errToast(new Error(t('captureInvalidJson')))}};
+  window.addEventListener('message',onMsg);return()=>window.removeEventListener('message',onMsg)},[]); // eslint-disable-line
+ const doManual=(v:any)=>run('manual',async()=>{const fields:any={};Object.entries(v).forEach(([k,val])=>{if(val!==''&&val!=null)fields[k]=isNaN(Number(val))||k==='title'||k==='city'||k==='area_name'||k==='address'||k==='description_clean'||k==='category'||k==='purpose'||k==='price_currency'||k==='area_unit'?val:Number(val)});gotProperty(await api('/extract/manual',{method:'POST',body:JSON.stringify({fields})}),'manual')},{method:'manual'});
+ const patchField=async(name:string,patch:any)=>{const prev=property;const next={...property,fields:{...property.fields,[name]:{...(property.fields[name]||{source:'manual',confidence:1}),...patch}}};setProperty(next);
+   try{await api('/properties/'+property.id,{method:'PATCH',body:JSON.stringify({fields:{[name]:patch}})});setMeta((m:any)=>m?normalizeExtraction({property:next,extraction:{...m,missing:undefined,fields_count:undefined,photos_count:undefined}},m.method):m)}catch(e){setProperty(prev);errToast(e)}};
+ const attest=async(v:boolean)=>{setAttested(v);if(v&&property?.id)try{await api(`/properties/${property.id}/attest`,{method:'POST',body:JSON.stringify({authorized:true})})}catch(e){setAttested(false);errToast(e)}};
+ const images=property?.images||[];
+ const setImages=(imgs:any[])=>setProperty((p:any)=>({...p,images:imgs}));
+ const refreshProperty=async()=>{try{setProperty(await api('/properties/'+property.id))}catch{}};
+ const uploadImages=(files:File[])=>run('img',async()=>{const fd=new FormData();files.forEach(f=>fd.append('files',f));
+   const d=await api(`/properties/${property.id}/images`,{method:'POST',body:fd});
+   const{images:added,errors}=parseImageUploadResult(d);setImageErrors(errors);
+   if(added.length&&added[0]?.id)setImages([...images,...added]);else await refreshProperty();
+   if(errors.length)toast(t('imageUploadErrors'),'err',errors.join(' · '));else toast(t('saved'),'ok')});
+ const patchImage=async(img:any,patch:any)=>{const prev=images;setImages(images.map((x:any)=>x.id===img.id?{...x,...patch}:patch.is_main?{...x,is_main:false}:x));
+   try{await api('/images/'+img.id,{method:'PATCH',body:JSON.stringify(patch)})}catch(e){setImages(prev);errToast(e)}};
+ const applyAutoCleanAll=async(v:boolean)=>{setAutoCleanAll(v);let failed=0;
+   for(const img of images){try{await api('/images/'+img.id,{method:'PATCH',body:JSON.stringify({auto_clean:v})});
+     if(v&&['none','failed'].includes(img.clean_status||'none'))await api(`/images/${img.id}/clean`,{method:'POST',body:'{}'})}catch{failed++}}
+   if(failed){setAutoCleanAll(!v);toast(t('couldNotLoad'),'err')}await refreshProperty()};
+ const applyEnhance=async(v:boolean)=>{setEnhancePhotos(v);setEnhanceNote('');
+   let confirmed=false;const next=[...images];
+   for(let i=0;i<next.length;i++){try{const d=await api('/images/'+next[i].id,{method:'PATCH',body:JSON.stringify({enhanced:v})});
+     const merged=d?.image||d;if(merged&&'enhanced' in merged){confirmed=true;next[i]={...next[i],...merged}}}catch{}}
+   if(confirmed){setImages(next);setEnhanceNote(v?t('enhanceSavedNote'):'')}else{setEnhancePhotos(!v);toast(t('couldNotLoad'),'err')}};
+ const onDragEnd=async(e:any)=>{const{active,over}=e;if(!over||active.id===over.id)return;
+   const oldI=images.findIndex((x:any)=>String(x.id)===active.id),newI=images.findIndex((x:any)=>String(x.id)===over.id);
+   const next=arrayMove(images,oldI,newI).map((x:any,i:number)=>({...x,sort_order:i}));setImages(next);
+   try{await api('/images/reorder',{method:'POST',body:JSON.stringify({property_id:property.id,ordered_ids:next.map((x:any)=>x.id)})})}catch(err){setImages(images);errToast(err)}};
+ const propose=()=>run('brand',async()=>{const d=await api('/branding/propose',{method:'POST',body:JSON.stringify({property_id:property.id,profile_id:profileId})});
+   setChanges(d.changes||[]);setSelChanges((d.changes||[]).map((c:any)=>String(c.id)));(d.warnings||[]).forEach((w:string)=>toast(w,'info'))});
+ const applyBranding=()=>run('apply',async()=>{const d=await api('/branding/apply',{method:'POST',body:JSON.stringify({property_id:property.id,profile_id:profileId,change_ids:selChanges,attestation:attested,add_source_credit:sourceCredit})});
+   if(d.property)setProperty(d.property);(d.summary||[]).forEach((s:string)=>toast(s,'ok'))});
+ const settings=(e:any=edit)=>({blocks,block_order:blocks,title_override:e.title_override,description_override:e.description_override,footer:e.footer_override,footer_override:e.footer_override,tagline_override:e.tagline_override,contact_visibility:normalizeContactVisibility(e.contact_visibility),qr_target:normalizeQrTarget(e.qr_target),...(e.colors?.primary?{colors:e.colors}:{}),...(e.font?{font:e.font}:{}),bleed:e.bleed,auto_clean:autoCleanAll,clean_choices:cleanState.choices,enhance_photos:enhancePhotos});
+ const ensureBrochure=async(tplId:string=templateId,editOverride?:any)=>{if(!attested)throw new Error(t('attestFirst'));const body={property_id:property.id,profile_id:profileId||undefined,template_id:tplId,layout,language:lang,settings:settings(editOverride)};
+   const patchBody={template_id:tplId,layout,language:lang,settings:settings(editOverride)};
+   const b=brochure?.id?await api('/brochures/'+brochure.id,{method:'PATCH',body:JSON.stringify(patchBody)}):await api('/brochures',{method:'POST',body:JSON.stringify(body)});
+   setBrochure(b);lastSavedRef.current=JSON.stringify(settings(editOverride));return b};
+ useEffect(()=>{if(!brochure?.id||busy)return;const cur=JSON.stringify(settings());if(cur===lastSavedRef.current)return;
+  const id=brochure.id;const timer=setTimeout(async()=>{setSaveState('saving');
+   try{const b=await api('/brochures/'+id,{method:'PATCH',body:JSON.stringify({settings:JSON.parse(cur)})});
+    lastSavedRef.current=cur;if(b?.id)setBrochure(b);setSaveState('saved')}
+   catch(e){setSaveState('');errToast(e)}},800);
+  return ()=>clearTimeout(timer)},[edit,blocks,brochure?.id,busy,autoCleanAll,cleanState.choices,enhancePhotos]); // eslint-disable-line
+ const renderPreview=(tplId:string=templateId,editOverride?:any)=>run('preview',async()=>{const b=await ensureBrochure(tplId,editOverride);const d=await api(`/brochures/${b.id}/preview`,{method:'POST'});setPages(d.pages||[]);setPreviewVersion(v=>v+1);renderedKeyRef.current=JSON.stringify({s:settings(editOverride),templateId:tplId,layout,lang,profileId,p:property?JSON.stringify(property.fields||{}).length+':'+(images||[]).map((x:any)=>x.id+':'+(x.clean_status||'')+':'+(x.included===false?'0':'1')).join(','):''})});
+ // Tapping a style in the gallery applies it in the browser at once:
+ // old slides are cleared (no stale design can stay on screen), the new
+ // style's own colours/font are used unless the user customised them,
+ // and a fresh server preview is rendered immediately. Photos, fields
+ // and every other setting are kept. If something else is busy, the
+ // render is queued and runs as soon as it finishes.
+ const chooseStyle=(id:string)=>{if(id===templateId&&pages.length)return;
+  const tplNext=templateList.find(x=>x.id===id);const prof=profileList.find((x:any)=>String(x.id)===String(profileId))||profileList[0];
+  const cf=initialEditColorsFont(tplNext,prof);
+  const nextEdit={...edit,colors:editCustom.colors?edit.colors:cf.colors,font:editCustom.font?edit.font:cf.font};
+  setTemplateId(id);localStorage.setItem('app_template',id);setEdit(nextEdit);
+  setPages([]);renderedKeyRef.current='';autoPreviewRef.current='';
+  if(property&&attested&&online){if(busyRef.current)pendingStyleRef.current={id,nextEdit};else renderPreview(id,nextEdit)}};
+ useEffect(()=>{if(busy||!pendingStyleRef.current)return;const p=pendingStyleRef.current;pendingStyleRef.current=null;
+  if(property&&attested&&online)renderPreview(p.id,p.nextEdit)},[busy]); // eslint-disable-line
+ // Entering Choose design with a ready property renders the slides once
+ // automatically, so the chosen style is visible without another tap.
+ useEffect(()=>{if(step!==2||!property||!attested||!online||busy||pages.length||!templateId)return;
+  const key=templateId+':'+(brochure?.id||property.id);if(autoPreviewRef.current===key)return;
+  autoPreviewRef.current=key;renderPreview()},[step,property,attested,online,busy,pages.length,templateId]); // eslint-disable-line
+ const regenerateProfile=()=>run('regen',async()=>{const b=await ensureBrochure();
+  try{const d=await api(`/brochures/${b.id}/regenerate-profile`,{method:'POST'});
+   const nb=d?.brochure||(d?.id?d:null);if(nb)setBrochure(nb);const s=nb?.settings||d?.settings;
+   if(s)setEdit((e:any)=>({...e,contact_visibility:normalizeContactVisibility(s.contact_visibility??e.contact_visibility),qr_target:normalizeQrTarget(s.qr_target??e.qr_target),footer_override:s.footer_override??e.footer_override,tagline_override:s.tagline_override??e.tagline_override}));
+   profiles.refetch();const p=await api(`/brochures/${b.id}/preview`,{method:'POST'});setPages(p.pages||[]);setPreviewVersion(v=>v+1);toast(t('regenerateProfile'),'ok')}
+  catch(e:any){if(e?.status===404||e?.status===405)toast(t('regenerateProfile'),'err',t('regenerateUnavailable'));else errToast(e)}});
+ const download=async(format:string)=>run('dl',async()=>{const b=await ensureBrochure();
+   try{const j=await api(`/brochures/${b.id}/render`,{method:'POST',body:JSON.stringify({format})});if(j.job_id)await pollJob(j.job_id,setJob)}catch(e:any){if(e.status!==404&&e.status!==405)throw e}
+   const blob=await api(`/brochures/${b.id}/download?format=${format}`);
+   downloadBlob(blob instanceof Blob?blob:new Blob([JSON.stringify(blob)]),`brochure.${format==='jpg'?'jpg':format}`);toast(t('download'),'ok')});
+ const share=async()=>{const title=fieldVal(property,'title')||t('shareBrochureText');
+   try{const b=await ensureBrochure();const blob=await api(`/brochures/${b.id}/download?format=pdf`);
+     const file=new File([blob instanceof Blob?blob:new Blob([blob])],'brochure.pdf',{type:'application/pdf'});
+     if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({title,files:[file]});return}
+     downloadBlob(file,'brochure.pdf');toast(t('download'),'ok')}catch(e){errToast(e)}};
+ const selectedProfile=profileList.find((p:any)=>String(p.id)===String(profileId));
+ const tpl=templateList.find(x=>x.id===templateId)||templateList[0];
+ const cropSrc=useAuthImageUrl(cropImg?.url||cropImg?.thumb_url);
+ const previewStale=pages.length>0&&renderedKeyRef.current!==''&&renderedKeyRef.current!==JSON.stringify({s:settings(),templateId,layout,lang,profileId,p:property?JSON.stringify(property.fields||{}).length+':'+(images||[]).map((x:any)=>x.id+':'+(x.clean_status||'')+':'+(x.included===false?'0':'1')).join(','):''});
+ const counts=useMemo(()=>fieldStateCounts(property),[property]);
+ const flagged=flaggedCount(images);
+ const mainImg=images.find((x:any)=>x.is_main&&x.included!==false)||images.find((x:any)=>x.included!==false);
+ useEffect(()=>{if(editCustom.colors&&editCustom.font)return;if(!tpl&&!selectedProfile)return;
+  const cf=initialEditColorsFont(tpl,selectedProfile);
+  setEdit((e:any)=>({...e,colors:editCustom.colors?e.colors:cf.colors,font:editCustom.font?e.font:cf.font}))},[templateId,profileId,templatesQ.data,profiles.data]); // eslint-disable-line
+ useEffect(()=>{if(selectedProfile?.language)setLang(selectedProfile.language);else if(uiLang)setLang(uiLang)},[profileId]); // eslint-disable-line
+ const goStep=(i:number)=>{if(canGoToStep(i,!!property,attested))setStep(i);else if(i>1)toast(t('attestFirst'),'err')};
+ const onAlternative=(k:AlternativeKind)=>{setStep(0);setTab(k)};
+ const canNext=step===0?!!property:step===1?attested:true;
+ const busyLabel=busy==='dl'?t('makingFile',{format:'PDF'}):t(BUSY_LABEL[busy]||'workingNow');
+ return(<div className="max-w-5xl mx-auto"><div className="flex flex-wrap items-center justify-between gap-3 mb-4"><h1 className="text-2xl sm:text-3xl font-extrabold">{t('create')}</h1>{property&&<button className="btn2" onClick={discardDraft}>{t('discardDraft')}</button>}</div>
+ <p className="text-sm font-bold text-brand-700 dark:text-brand-100 mb-2" aria-live="polite">{t('stepOfTotal',{current:fmtNum(step+1,uiLang),total:fmtNum(CREATE_STEPS.length,uiLang)})} — {t(CREATE_STEPS[step])}</p>
+ <ol className="grid grid-cols-4 gap-1.5" aria-label={t('stepsLabel')}>{CREATE_STEPS.map((s,i)=>(<li key={s}><button aria-current={step===i?'step':undefined} disabled={!canGoToStep(i,!!property,attested)} title={i>1&&property&&!attested?t('attestFirst'):''} onClick={()=>goStep(i)} className={`w-full rounded-xl px-2 py-2 text-[13px] sm:text-sm font-bold min-h-[44px] leading-snug ${step===i?'bg-brand-600 text-white':i<step?'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100':'bg-white dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700'}`}>{fmtNum(i+1,uiLang)}. {t(s)}</button></li>))}</ol>
+ {busy&&<BusyBanner label={busyLabel} job={job} onCancel={job?.id?async()=>{try{await api('/jobs/'+job.id+'/cancel',{method:'POST',body:'{}'});toast(t('cancelJob'),'info')}catch(e){errToast(e)}}:undefined}/>}
+ <motion.section key={step} initial={reduce?false:{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{duration:reduce?0:.25}} className="mt-4">
+ {step===0&&<div className="space-y-4">{failure&&<ExtractionResultPanel meta={failure} onAlternative={onAlternative}/>}<div className="card"><div className="flex flex-wrap gap-2 mb-4" role="tablist">
+   {[['url',Link2,t('pasteUrl')],['paste',ClipboardPaste,t('pasteText')],['screenshot',ScanText,t('screenshotTab')],['upload',Upload,t('uploadHtml')],['manual',PencilLine,t('manual')],['bookmarklet',Bookmark,t('bookmarklet')]].map(([k,Icon,label]:any)=>(
+   <button key={k} role="tab" aria-selected={tab===k} className={tab===k?'btn':'btn2'} onClick={()=>setTab(k)}><Icon size={16}/>{label}</button>))}</div>
+  {tab==='url'&&<div>
+   <PropertyLinkBox initialUrl={url} busy={busy==='extract'} disabled={!online}
+    onStart={link=>{setUrl(link);extractUrl(link)}} onAlternative={kind=>setTab(kind)}/>
+   {!online&&<p className="text-sm text-amber-700 dark:text-amber-300 mt-2">{t('onlineOnly')} — {t('altBlocked')} / {t('altManual')}</p>}</div>}
+  {tab==='paste'&&<div>
+   <h2 className="font-extrabold text-lg">{t('pasteTextTitle')}</h2>
+   <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 mb-3">{t('pasteTextGuide')}</p>
+   <div className="flex gap-2 mb-2">{(['text','html'] as const).map(k=><button key={k} aria-pressed={pasteKind===k} className={pasteKind===k?'btn':'btn2'} onClick={()=>setPasteKind(k)}>{k.toUpperCase()}</button>)}</div>
+   <label className="label" htmlFor="paste">{t('pasteTextTitle')}</label>
+   <textarea id="paste" rows={12} className="input !text-base" placeholder={t('pasteTextPlaceholder')} value={paste} onChange={e=>{setPaste(e.target.value);const k=detectPasteKind(e.target.value);setPasteKind(k);setPasteDetected(e.target.value.trim()?(k==='html'?t('pasteDetectedHtml'):t('pasteDetectedText')):'')}}/>
+   {pasteDetected&&<p className="text-sm text-brand-700 dark:text-brand-100 mt-1" role="status">{pasteDetected}</p>}
+   <PasteTextSummary text={paste}/>
+   <input aria-label={t('sourceUrlOptional')} dir="ltr" className="input mt-3" placeholder={t('sourceUrlOptional')} value={url} onChange={e=>setUrl(e.target.value)}/>
+   <button className="btn mt-3" disabled={!paste.trim()||!!busy} onClick={()=>doPaste()}>{busy==='paste'?t('readingText'):t('continue')}</button></div>}
+  {tab==='screenshot'&&<ScreenshotOcrPanel busy={busy==='paste'} onUseText={text=>doPaste(text,'text')}/>}
+  {tab==='upload'&&<div onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();const f=e.dataTransfer.files?.[0];if(f)uploadHtml(f)}}><h2 className="font-extrabold text-lg mb-1">{t('altUpload')}</h2><p className="text-sm text-slate-500 mb-3">{t('uploadGuide')}</p>
+   <input aria-label={t('sourceUrlOptional')} dir="ltr" className="input mb-3" placeholder={t('sourceUrlOptional')} value={url} onChange={e=>setUrl(e.target.value)}/>
+   <button className="btn" disabled={!!busy} onClick={()=>htmlRef.current?.click()}><Upload size={16}/>{busy==='html'?t('readingText'):t('uploadHtml')}</button>
+   {uploadName&&<p className="text-sm mt-2" role="status">{t('uploadChosen')}: {uploadName}</p>}
+   <input ref={htmlRef} type="file" accept=".html,.htm,.mhtml,.json,image/*" className="sr-only" aria-label={t('uploadHtml')} onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)uploadHtml(f)}}/></div>}
+  {tab==='manual'&&<form onSubmit={manual.handleSubmit(doManual)} className="grid sm:grid-cols-2 gap-3">
+   {[['title',t('title')+' *','text'],['city',t('city'),'text'],['area_name',t('areaName'),'text'],['address',t('address'),'text'],['price_amount',t('priceAmount'),'decimal'],['area_value',t('areaValue'),'decimal'],['bedrooms',t('bedrooms'),'numeric'],['bathrooms',t('bathrooms'),'numeric'],['kitchens',t('kitchens'),'numeric'],['lounges',t('lounges'),'numeric'],['drawing_rooms',t('drawingRooms'),'numeric'],['servant_rooms',t('servantRooms'),'numeric'],['floors',t('floors'),'numeric'],['parking',t('parking'),'numeric']].map(([k,l,mode])=>(
+   <div key={k}><label className="label" htmlFor={'m-'+k}>{l}</label><input id={'m-'+k} className="input" inputMode={mode as any} {...manual.register(k as any)}/>{(manual.formState.errors as any)[k]&&<p className="text-red-600 text-sm" role="alert">{t('titleRequired')}</p>}</div>))}
+   {[['category',t('category'),[['house',t('house')],['apartment',t('apartment')],['plot',t('plot')],['commercial',t('commercial')],['farmhouse',t('farmhouse')]]],['purpose',t('purpose'),[['sale',t('forSale')],['rent',t('forRent')]]],['price_currency',t('currency'),[['PKR','PKR'],['USD','USD'],['AED','AED'],['GBP','GBP']]],['area_unit',t('areaUnit'),[['marla','Marla'],['kanal','Kanal'],['sqft','Sq ft'],['sqyd','Sq yd'],['sqm','Sq m'],['acre','Acre']]]].map(([k,l,opts]:any)=>(
+   <div key={k}><label className="label" htmlFor={'m-'+k}>{l}</label><select id={'m-'+k} className="input" defaultValue="" {...manual.register(k)}><option value="">{t('choose')}</option>{opts.map(([v,ol]:any)=><option key={v} value={v}>{ol}</option>)}</select></div>))}
+   <div className="sm:col-span-2"><label className="label" htmlFor="m-desc">{t('description')}</label><textarea id="m-desc" rows={4} className="input" {...manual.register('description_clean')}/></div>
+   <button className="btn sm:col-span-2" disabled={!!busy}>{busy==='manual'?t('workingNow'):t('continue')}</button></form>}
+  {tab==='bookmarklet'&&<BookmarkletPanel onImport={importCapture} busy={busy==='capture'}/>}
+ </div></div>}
+ {step===1&&(!property?<Empty title={t('empty')} action={<button className="btn" onClick={()=>setStep(0)}>{t('stepAddProperty')}</button>}/>:
+  <div className="space-y-6">
+  <section aria-label={t('stepCheckDetails')} className="space-y-4">
+   {meta&&<ExtractionResultPanel meta={meta} onAlternative={onAlternative}/>}
+   <div className="card"><p className="font-bold" role="status">{t('detailsFound',{count:fmtNum(counts.ok+counts.check,uiLang)})}</p>
+   <p className="text-sm text-slate-500 dark:text-slate-400 mb-2">{t('detailsHelp')}</p>
+   <p className="text-sm"><strong>{t('source')}:</strong> {property.source_url?<a className="text-brand-600 break-all" href={property.source_url} target="_blank" rel="noreferrer">{property.source_url}</a>:'—'}</p>
+   {property.completeness!=null&&<p className="text-sm mt-1">{t('completeness')}: <strong>{fmtNum(Math.round(property.completeness<=1?property.completeness*100:property.completeness),uiLang)}%</strong></p>}
+   {(property.warnings||[]).map((w:string,i:number)=><p key={i} className="rounded-xl bg-amber-50 dark:bg-amber-900/30 p-3 text-sm mt-2" role="alert">{w}</p>)}
+   {counts.missing>0&&<p className="rounded-xl bg-amber-50 dark:bg-amber-900/30 p-3 text-sm mt-3 font-semibold" role="status">{t('missingCount',{count:fmtNum(counts.missing,uiLang)})}</p>}
+   {counts.check>0&&<p className="rounded-xl bg-amber-50 dark:bg-amber-900/30 p-3 text-sm mt-2 font-semibold" role="status">{t('checkCount',{count:fmtNum(counts.check,uiLang)})}</p>}
+   {counts.missing===0&&counts.check===0&&<p className="rounded-xl bg-emerald-50 dark:bg-emerald-900/30 p-3 text-sm mt-3 font-semibold" role="status">{t('allDetailsOk')}</p>}
+   <button className="btn2 mt-3" disabled={!online||!!busy} title={!online?t('onlineOnly'):''} onClick={()=>run('ai',async()=>{const d=await api('/ai/polish',{method:'POST',body:JSON.stringify({property_id:property.id})});if(d.property)setProperty(d.property);toast(t('polish'),'ok')})}><Sparkles size={16}/>{busy==='ai'?t('workingNow'):t('polish')}</button></div>
+   <FieldCards property={property} lang={uiLang} onPatch={patchField}/>
+   {[['features',t('features')],['amenities',t('amenities')],['nearby',t('nearby')]].map(([k,l])=>asArray(property[k]).length>0&&(
+    <div key={k} className="card"><h2 className="font-bold mb-2">{l}</h2><div className="flex flex-wrap gap-1.5">{asArray(property[k]).map((x:any,i:number)=><span key={i} className="badge bg-slate-100 dark:bg-slate-800 !py-1.5 !px-2.5">{typeof x==='string'?x:x.value}</span>)}</div></div>))}
+   <label className="card flex gap-3 items-start cursor-pointer"><input type="checkbox" className="h-6 w-6 mt-0.5 shrink-0" checked={attested} onChange={e=>attest(e.target.checked)}/><span className="font-semibold">{t('attest')}</span></label>
+  </section>
+  <section aria-label={t('stepPhotos')} className="space-y-4">
+   <div><h2 className="font-extrabold text-xl">{t('stepPhotos')}</h2><p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t('photosHelp')}</p></div>
+   <BrochureCleanToggle enabled={autoCleanAll} onChange={applyAutoCleanAll} flagged={flagged} lang={uiLang}/>
+   <AiCleanCard/>
+   <div className="card border-2 border-dashed !border-slate-300 dark:!border-slate-600 text-center"
+    onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files.length)uploadImages([...e.dataTransfer.files])}}>
+    <p className="font-bold mb-2">{t('addPhotos')}</p><p className="text-sm text-slate-500 mb-3">{t('dragDropPhotos')}</p>
+    {images.length>0&&<p className="text-sm font-semibold mb-2" role="status">{t('photosSummary',{included:fmtNum(images.filter((x:any)=>x.included!==false).length,uiLang),total:fmtNum(images.length,uiLang)})}</p>}
+    {images.length>0&&!images.some((x:any)=>x.is_main)&&<p className="text-sm text-amber-700 dark:text-amber-300 mb-2" role="alert">{t('noMainPhoto')}</p>}
+    {images.some((x:any)=>x.is_main&&x.included===false)&&<p className="text-sm text-amber-700 dark:text-amber-300 mb-2" role="alert">{t('mainPhotoExcluded')}</p>}
+    {imageErrors.length>0&&<div className="text-start rounded-xl bg-red-50 dark:bg-red-900/30 p-3 mb-3" role="alert"><p className="font-bold text-sm">{t('imageUploadErrors')}</p>{imageErrors.map((e,i)=><p key={i} className="text-sm break-words">{e}</p>)}</div>}
+    <div className="flex flex-wrap justify-center gap-2"><button className="btn" disabled={!!busy} onClick={()=>fileRef.current?.click()}><Upload size={16}/>{busy==='img'?t('uploadingPhotos'):t('addPhotos')}</button>
+    <label className="btn2 cursor-pointer"><Camera size={16}/>{t('camera')}<input type="file" accept="image/*" capture="environment" className="sr-only" onChange={e=>{const fs=[...(e.target.files||[])];e.target.value='';if(fs.length)uploadImages(fs)}}/></label></div>
+    <input ref={fileRef} type="file" accept="image/*" multiple className="sr-only" aria-label={t('addPhotos')} onChange={e=>{const fs=[...(e.target.files||[])];e.target.value='';if(fs.length)uploadImages(fs)}}/></div>
+   {images.length>0&&<CheckerSection images={images} lang={uiLang} filter={checkerFilter} onFilter={setCheckerFilter} enhance={enhancePhotos} onEnhance={applyEnhance} enhanceNote={enhanceNote}/>}
+   {!images.length?<Empty title={t('noPhotosYet')} body={t('addPhotos')}/>:
+   <DndContext collisionDetection={closestCenter} onDragEnd={onDragEnd}><SortableContext items={filterImages(images,checkerFilter).map((x:any)=>String(x.id))} strategy={rectSortingStrategy}>
+    {filterImages(images,checkerFilter).length===0&&<p className="text-sm text-slate-500 dark:text-slate-400" role="status">{t('filterEmpty')}</p>}
+    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">{filterImages(images,checkerFilter).map((img:any)=>{const warns=[...(img.warnings||[]),...(img.width&&img.width<800?[t('lowResolution',{w:img.width,h:img.height})]:[])];
+     const displayUrl=cleanDisplayUrl(img,cleanState.choices[String(img.id)]);
+     return(<SortableImg key={img.id} img={img}>
+     <AuthImg src={displayUrl||img.thumb_url||img.url} alt={img.caption||''} className="w-full h-44 object-cover rounded-xl bg-slate-100"/>
+     <div className="mt-2"><CheckerStatusChip img={img} lang={uiLang}/></div>
+     {warns.map((w:string,i:number)=><p key={i} className="text-xs text-amber-700 dark:text-amber-300 mt-1.5" role="alert">⚠ {w}</p>)}
+     <input aria-label={t('caption')} className="input mt-2" placeholder={t('caption')} defaultValue={img.caption||''} onBlur={e=>{if(e.target.value!==(img.caption||''))patchImage(img,{caption:e.target.value})}}/>
+     <div className="flex flex-wrap gap-1.5 mt-2">
+      <button aria-pressed={!!img.is_main} className={img.is_main?'btn !px-3':'btn2 !px-3'} onClick={()=>patchImage(img,{is_main:true})}><Star size={15}/>{t('main')}</button>
+      <label className="btn2 !px-3 cursor-pointer"><input type="checkbox" className="h-5 w-5" checked={img.included!==false} onChange={e=>patchImage(img,{included:e.target.checked})}/>{t('include')}</label>
+      <button className="btn2 !px-3" aria-label={t('crop')} onClick={()=>setCropImg(img)}><Crop size={15}/></button>
+      <button className="btn2 !px-3" aria-label={t('rotate')} onClick={()=>run('rot',async()=>{await api(`/images/${img.id}/transform`,{method:'POST',body:JSON.stringify({rotate:90})});await refreshProperty()})}><RotateCw size={15}/></button>
+      <button className="btn2 !px-3 !text-red-600" aria-label={t('delete')} onClick={async()=>{if(!confirm(t('confirmDeletePhoto')))return;setImages(images.filter((x:any)=>x.id!==img.id));try{await api('/images/'+img.id,{method:'DELETE'})}catch(e){errToast(e);refreshProperty()}}}><Trash2 size={15}/></button>
+     </div>
+     <ImageCleanPanel img={img} lang={uiLang} autoCleanAll={autoCleanAll} state={cleanState} onState={setCleanState}
+      onImageChange={next=>setImages(images.map((x:any)=>x.id===next.id?next:x))}/>
+     <ReplaceOriginalPanel img={img} lang={uiLang} onImageChange={next=>setImages(images.map((x:any)=>x.id===next.id?next:x))}/>
+     <TeachLogoPanel img={img} onImageChange={next=>setImages(images.map((x:any)=>x.id===next.id?next:x))}/>
+     </SortableImg>)})}</div></SortableContext></DndContext>}
+  </section>
+  <section aria-label={t('stepCompanyDetails')} className="card space-y-4">
+   <div><h2 className="font-extrabold text-xl">{t('stepCompanyDetails')}</h2><p className="rounded-xl bg-amber-50 dark:bg-amber-900/30 p-3 text-sm mt-2" role="alert">{t('mandate')}</p></div>
+   <div><label className="label">{t('profile')}</label><select className="input" value={profileId} onChange={e=>setProfileId(e.target.value)}>
+    <option value="">—</option>{profileList.map((p:any)=><option key={p.id} value={p.id}>{p.name||'#'+p.id}</option>)}</select>
+    {!profileList.length&&<p className="text-sm text-slate-500 mt-1"><a className="text-brand-600 font-bold" href="/profile">{t('profile')}</a></p>}</div>
+   <button className="btn" disabled={!profileId||!!busy} onClick={propose}>{busy==='brand'?t('workingNow'):t('proposed')}</button>
+   {changes.length>0&&<div className="space-y-2"><h3 className="font-bold">{t('proposed')}</h3>{changes.map((c:any)=>(
+    <label key={c.id} className="flex gap-3 items-start rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 p-3 cursor-pointer">
+     <input type="checkbox" className="h-6 w-6 shrink-0" checked={selChanges.includes(String(c.id))} onChange={e=>setSelChanges(s=>e.target.checked?[...s,String(c.id)]:s.filter(x=>x!==String(c.id)))}/>
+     <span className="min-w-0"><strong className="capitalize">{(c.field||c.kind||'').replace(/_/g,' ')}</strong>
+     <span className="block text-sm"><s className="text-red-600 break-words">{String(c.original??'—')}</s> → <span className="text-emerald-700 dark:text-emerald-300 break-words">{String(c.replacement??'')}</span></span>
+     {c.reason&&<span className="block text-xs text-slate-500">{c.reason}</span>}</span></label>))}
+    <label className="flex gap-3 items-center min-h-[44px]"><input type="checkbox" className="h-6 w-6" checked={sourceCredit} onChange={e=>setSourceCredit(e.target.checked)}/>{t('sourceCredit')}{property?.source_url?`: ${property.source_url}`:''}</label>
+    <button className="btn" disabled={!attested||!!busy} title={!attested?t('attest'):''} onClick={applyBranding}>{busy==='apply'?t('workingNow'):t('apply')}</button>
+    {!attested&&<p className="text-sm text-amber-700">{t('stepCheckDetails')}: {t('attest')}</p>}</div>}
+  </section>
+  </div>)}
+ {step===2&&<div className="space-y-4">{!profiles.isLoading&&<ProfileHint profile={selectedProfile}/>}
+  <div><h2 className="font-extrabold text-xl">{t('chooseStyle')}</h2>
+  <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t('chooseStyleHelp')}</p>
+  <p className="text-sm text-slate-500 dark:text-slate-400">{t('designHelp')}</p></div>
+  {(templatesQ.isError||(templatesQ.isSuccess&&!templateList.length))&&<div className="card" role="alert"><p className="font-bold">{t('templatesLoadError')}</p><button className="btn2 mt-3" onClick={()=>templatesQ.refetch()}>{t('retry')}</button></div>}
+  <div className="grid xl:grid-cols-[1fr_340px] gap-4 items-start">
+   <TemplatePicker templates={templateList} value={templateId} defaultId={selectedProfile?.default_template}
+    onChange={chooseStyle}/>
+   <aside className="xl:sticky xl:top-4"><h2 className="font-bold mb-2">{t('livePreview')}</h2>
+    <PropertyStylePreview property={property} tpl={tpl} companyName={selectedProfile?.name}/></aside>
+  </div>
+  <div className="card grid sm:grid-cols-3 gap-4">
+   <div><span className="label">{t('layout')}</span><div className="flex gap-2">{[['a4','A4'],['digital','Digital']].map(([v,l])=><button key={v} aria-pressed={layout===v} className={layout===v?'btn':'btn2'} onClick={()=>setLayout(v)}>{l}</button>)}</div></div>
+   <div><span className="label">{t('language')}</span><div className="flex gap-2"><button aria-pressed={lang==='en'} className={lang==='en'?'btn':'btn2'} onClick={()=>setLang('en')}>{t('english')}</button><button aria-pressed={lang==='ur'} className={lang==='ur'?'btn':'btn2'} onClick={()=>setLang('ur')}>{t('urdu')}</button></div></div>
+   <label className="flex gap-3 items-center min-h-[44px]"><input type="checkbox" className="h-6 w-6" checked={edit.bleed} onChange={e=>setEdit({...edit,bleed:e.target.checked})}/>{t('bleed')}</label>
+  </div>
+  <div className="grid lg:grid-cols-[1fr_340px] gap-4 items-start">
+  <div className="card"><h2 className="font-bold mb-3">{t('stepPreviewEdit')}</h2>{busy==='preview'?<div><Skeleton h={520}/><p className="text-sm font-semibold mt-3" role="status">{t('styleApplying')}</p></div>:pages.length?<SlideViewer pages={pages} cacheKey={previewVersion}/>:
+   <div><PropertyStylePreview property={property} tpl={tpl} companyName={selectedProfile?.name}/>
+   <p className="text-sm text-slate-500 mt-3">{t('previewFirst')}</p></div>}
+   {previewStale&&<p className="rounded-xl bg-amber-50 dark:bg-amber-900/30 p-3 text-sm mt-3" role="alert">{t('previewStale')}</p>}
+   <button className="btn mt-4" disabled={!online||!!busy||!attested} title={!attested?t('attestFirst'):!online?t('onlineOnly'):''} onClick={()=>renderPreview()}>{busy==='preview'?t('makingPreview'):t('rerender')}</button>
+   {!online&&<p className="text-sm text-amber-700 mt-2">{t('onlineOnly')}</p>}</div>
+  <div className="card space-y-3"><h2 className="font-bold">{t('edit')}</h2>
+   <div><span className="label">{t('currentStyle')}</span>
+   <p className="font-bold">{tpl?((uiLang==='ur'&&tpl.name_ur)||tpl.name):'—'}</p>
+   <p className="text-xs text-slate-500 mt-1">{t('chooseStyleHelp')}</p></div>
+   <div><label className="label">{t('title')}</label><input className="input" value={edit.title_override} placeholder={String(fieldVal(property,'title')||'')} onChange={e=>setEdit({...edit,title_override:e.target.value})}/></div>
+   <div><label className="label">{t('description')}</label><textarea rows={4} className="input" value={edit.description_override} onChange={e=>setEdit({...edit,description_override:e.target.value})}/></div>
+   <ContactControls value={edit} profile={selectedProfile} idPrefix="create" onChange={v=>setEdit({...edit,...v})}/>
+   <div><label className="label">{t('font')}</label><select className="input" value={edit.font} onChange={e=>{setEditCustom(c=>({...c,font:true}));setEdit({...edit,font:e.target.value})}}>{FONTS.map(x=><option key={x}>{x}</option>)}</select></div>
+   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">{(['primary','secondary','accent'] as const).map(k=>(<label key={k} className="text-xs font-bold">{t(k)}<input type="color" aria-label={t(k)} className="input !p-1 h-11 mt-1" value={edit.colors[k]||'#000000'} onChange={e=>{setEditCustom(c=>({...c,colors:true}));setEdit({...edit,colors:{...edit.colors,[k]:e.target.value}})}}/></label>))}</div>
+   <h3 className="font-bold pt-1">{t('blocks')}</h3><ul className="space-y-1">{BLOCKS.map(b=>{const idx=blocks.indexOf(b);return(
+    <li key={b} className="flex items-center gap-2 min-h-[44px]"><label className="flex items-center gap-2 flex-1"><input type="checkbox" className="h-5 w-5" checked={idx>=0} onChange={e=>setBlocks(e.target.checked?[...blocks,b]:blocks.filter(x=>x!==b))}/>{t(BLOCK_LABEL[b])}</label>
+    <button aria-label={`Move ${t(BLOCK_LABEL[b])} up`} className="btn2 !px-2" disabled={idx<=0} onClick={()=>setBlocks(arrayMove(blocks,idx,idx-1))}><ChevronUp size={15}/></button>
+    <button aria-label={`Move ${t(BLOCK_LABEL[b])} down`} className="btn2 !px-2" disabled={idx<0||idx>=blocks.length-1} onClick={()=>setBlocks(arrayMove(blocks,idx,idx+1))}><ChevronDown size={15}/></button></li>)})}</ul>
+   <button className="btn2 w-full" disabled={!!busy} onClick={()=>run('save',async()=>{await ensureBrochure();toast(t('saved'),'ok')})}>{busy==='save'?t('workingNow'):t('save')}</button>
+   <button className="btn2 w-full" disabled={!online||!!busy} title={!online?t('onlineOnly'):''} onClick={regenerateProfile}><RefreshCw size={16}/>{busy==='regen'?t('makingPreview'):t('regenerateProfile')}</button>
+   <p className="text-xs text-slate-500" aria-live="polite">{saveState==='saving'?t('workingNow'):saveState==='saved'?t('saved'):''}</p>
+  </div></div></div>}
+ {step===3&&<div className="card max-w-xl mx-auto text-center">
+  {pages.length?<div className="text-start"><SlideViewer pages={pages} cacheKey={previewVersion}/></div>:
+   <div className="text-start"><PropertyStylePreview property={property} tpl={tpl} companyName={selectedProfile?.name}/></div>}
+  <h2 className="font-extrabold text-xl mt-4">{edit.title_override||fieldVal(property,'title')||t('download')}</h2>
+  <p className="text-sm text-slate-500 mt-1">{t('downloadHelp')}</p>
+  {!attested&&<p className="text-sm text-amber-700 dark:text-amber-300 mt-3" role="alert">{t('attestFirst')}</p>}
+  {flagged>0&&<p className="text-sm font-semibold text-amber-700 dark:text-amber-300 mt-3 flex items-center justify-center gap-1.5" role="alert"><AlertTriangle size={15} aria-hidden/>{t('flaggedCount',{count:fmtNum(flagged,uiLang)})}</p>}
+  <div className="grid grid-cols-3 gap-2 mt-5">{['pdf','png','jpg'].map(f=>(<button key={f} className="btn" disabled={!online||!!busy||!attested} title={!attested?t('attestFirst'):!online?t('onlineOnly'):''} onClick={()=>download(f)}>{busy==='dl'?<Loader2 size={16} className="animate-spin" aria-hidden/>:<Download size={16}/>}{f.toUpperCase()}</button>))}</div>
+  {busy==='dl'&&<p className="text-sm font-semibold mt-3" role="status">{t('makingFile',{format:'PDF/PNG/JPG'})}</p>}
+  {!online&&<p className="text-sm text-amber-700 mt-3">{t('onlineOnly')}</p>}
+  <div className="flex flex-wrap justify-center gap-2 mt-3">
+   <button className="btn2" disabled={!online||!!busy||!attested} onClick={share}><Share2 size={16}/>{t('share')}</button>
+   <a className="btn2" target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(t('shareBrochureText')+': '+(fieldVal(property,'title')||''))}`}><MessageCircle size={16}/>{t('whatsappText')}</a>
+   <button className="btn2" disabled={!attested||!!busy} title={!attested?t('attestFirst'):''} onClick={()=>run('final',async()=>{const b=await ensureBrochure();await api(`/brochures/${b.id}/finalize`,{method:'POST'});toast(t('markFinal'),'ok')})}>{busy==='final'?t('workingNow'):t('markFinal')}</button>
+  </div></div>}
+ </motion.section>
+ {step===1&&!attested&&<p className="text-sm font-semibold text-amber-800 dark:text-amber-300 mt-6" role="alert">{t('attestFirst')}</p>}<div className="sticky bottom-[76px] lg:bottom-4 z-20 flex justify-between gap-3 mt-4 pb-2 bg-[#faf6ef]/95 dark:bg-[#14100c]/95 backdrop-blur rounded-2xl px-2 py-2 ring-1 ring-[#e3d3b8] dark:ring-[#3a2e22]">
+  <button className="btn2" disabled={step===0} onClick={()=>setStep(step-1)}>{t('back')}</button>
+  {step<3&&<button className="btn" disabled={!canNext} title={step===1&&!attested?t('attest'):''} onClick={()=>goStep(step+1)}>{t('next')}</button>}
+ </div>
+ {cropImg&&<Modal title={t('crop')} onClose={()=>setCropImg(null)}>
+  <div className="relative h-72 rounded-xl overflow-hidden bg-black"><Cropper image={cropSrc} crop={crop} zoom={zoom}  onCropChange={setCrop} onZoomChange={setZoom} onCropComplete={(_a:any,b:any)=>setCropArea(b)}/></div>
+  <label className="label mt-3">{t('zoom')}<input type="range" min={1} max={3} step={0.1} value={zoom} onChange={e=>setZoom(Number(e.target.value))} className="w-full"/></label>
+  <button className="btn w-full mt-2" disabled={!!busy} onClick={()=>run('crop',async()=>{await api(`/images/${cropImg.id}/transform`,{method:'POST',body:JSON.stringify({crop:cropArea?{x:cropArea.x,y:cropArea.y,w:cropArea.width,h:cropArea.height}:undefined})});setCropImg(null);await refreshProperty();toast(t('saved'),'ok')})}>{busy==='crop'?t('workingNow'):t('apply')}</button>
+ </Modal>}
+ </div>)}
