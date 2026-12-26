@@ -1,0 +1,89 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": null
+    },
+    "windows": []
+  },
+  "build": {
+    "frontendDist": "../src"
+  },
+  "bundle": {
+    "active": true,
+    "category": "Business",
+    "externalBin": [
+      "binaries/brochure-server"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ],
+        "section": "utils"
+      }
+    },
+    "longDescription": "Property Brochure turns a property listing link, pasted text, screenshot or manual details into a polished brochure PDF. It runs entirely on this computer; your data stays in your user profile.",
+    "macOS": {
+      "dmg": {
+        "appPosition": {
+          "x": 180,
+          "y": 200
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 200
+        },
+        "windowSize": {
+          "height": 420,
+          "width": 660
+        }
+      },
+      "minimumSystemVersion": "11.0"
+    },
+    "publisher": "Property Brochure",
+    "resources": {
+      "../../frontend/dist": "frontend/dist",
+      "../../templates": "templates",
+      "resources/chromium": "browsers",
+      "resources/sidecar": "sidecar"
+    },
+    "shortDescription": "Create professional property brochures from a listing link",
+    "targets": [
+      "nsis",
+      "dmg",
+      "appimage",
+      "deb"
+    ],
+    "windows": {
+      "nsis": {
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "languages": [
+          "English"
+        ],
+        "startMenuFolder": "Property Brochure",
+        "uninstallerIcon": "icons/icon.ico"
+      },
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      }
+    }
+  },
+  "identifier": "app.brochures.desktop",
+  "productName": "Property Brochure",
+  "version": "3.3.0"
+}

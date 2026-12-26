@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "description": "Splash window only. The sidecar is spawned from Rust, and the real UI is served by the sidecar over loopback HTTP, so the webview needs no Tauri IPC permissions beyond core defaults.",
+  "identifier": "default",
+  "permissions": [
+    "core:default"
+  ],
+  "windows": [
+    "main"
+  ]
+}

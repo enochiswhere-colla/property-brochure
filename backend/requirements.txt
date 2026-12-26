@@ -1,0 +1,30 @@
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+email-validator==2.4.0
+SQLAlchemy==2.1.10
+alembic==1.20.1
+argon2-cffi==25.1.0
+PyJWT==2.15.1
+httpx==0.29.0
+beautifulsoup4==4.15.0
+lxml==6.2.1
+extruct==0.18.0
+Pillow==13.0.0
+ImageHash==5.0.3
+# watermark auto-clean engine (vendored v1.3.0; Fast OpenCV path).
+# The engine normalizes OpenCV 4/5 API differences, so 4.11+ through 5.x
+# are supported; the range keeps installs reproducible without going stale.
+numpy==2.5.5
+opencv-python-headless>=4.11.0.86,<6
+# optional AI clean (LaMa ONNX, ~208 MB model downloaded once from
+# Settings in the app). The runtime lives in requirements-optional.txt,
+# installed best-effort by start-windows.bat. The app runs without it
+# on the Fast path.
+segno==1.6.6
+playwright==1.66.0
+python-multipart==0.0.36
+# Windows has no system tz database; zoneinfo needs this there.
+tzdata>=2024.1; sys_platform == "win32"
+# dev/test
+pytest==9.2.0

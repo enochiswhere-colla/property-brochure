@@ -1,0 +1,13 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+# Frozen sidecar binaries are built by packaging/build_sidecar.py in CI;
+# only the placeholder that keeps the directory in git is tracked.
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+# Playwright Chromium is downloaded in CI and bundled as a resource;
+# it is far too large to commit.
+src-tauri/resources/chromium/*
+!src-tauri/resources/chromium/.gitkeep
+src-tauri/resources/sidecar/*
+!src-tauri/resources/sidecar/.gitkeep

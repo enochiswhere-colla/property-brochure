@@ -1,0 +1,424 @@
+{
+ "files": [
+  {
+   "path": "desktop/src-tauri/icons/128x128.png",
+   "sha256": "1454a5ad9c7e3a22c8cacf12136997aa49cb1b087cf8008873014343fcc5e25c",
+   "parts": [
+    "assets/parts/desktop__src-tauri__icons__128x128.png.b64"
+   ]
+  },
+  {
+   "path": "desktop/src-tauri/icons/128x128@2x.png",
+   "sha256": "aa76edc693ec82df55da988cb074c7fb20437fcf50129c0d4532e1e622b27adc",
+   "parts": [
+    "assets/parts/desktop__src-tauri__icons__128x128@2x.png.b64"
+   ]
+  },
+  {
+   "path": "desktop/src-tauri/icons/32x32.png",
+   "sha256": "59e100a4f210650d44931b904cc849446dc4c073cd0f1f2430d93f5bedeeb245",
+   "parts": [
+    "assets/parts/desktop__src-tauri__icons__32x32.png.b64"
+   ]
+  },
+  {
+   "path": "desktop/src-tauri/icons/icon.icns",
+   "sha256": "4e05428816fcbb5abe42e92a0221eba3f3c31153cf0bd97348b4bc49e6fc4864",
+   "parts": [
+    "assets/parts/desktop__src-tauri__icons__icon.icns.b64"
+   ]
+  },
+  {
+   "path": "desktop/src-tauri/icons/icon.ico",
+   "sha256": "4acb45d8de121918c6ff2a521e14fc52934ee9c104ebc46dd1f45bc3c90a4e53",
+   "parts": [
+    "assets/parts/desktop__src-tauri__icons__icon.ico.b64"
+   ]
+  },
+  {
+   "path": "desktop/src-tauri/icons/icon.png",
+   "sha256": "e1d8aa3411cd96aefdf4abdc797cf0208d8f381084bd83482c069abc89c5902c",
+   "parts": [
+    "assets/parts/desktop__src-tauri__icons__icon.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/icons/apple-touch-icon.png",
+   "sha256": "373389708ea6da5192dab1d8f1fe9ee4928912ec951512122672c1f6a5c196e3",
+   "parts": [
+    "assets/parts/frontend__public__icons__apple-touch-icon.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/icons/icon-192.png",
+   "sha256": "bd9c31685354537acdf9854f8fdc34e962830a5aa4be2cddd13431bd8bcbe329",
+   "parts": [
+    "assets/parts/frontend__public__icons__icon-192.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/icons/icon-512.png",
+   "sha256": "08a6682ff813a0e267d33199f3263f69a7fbbf3167eaa0e134193da69477ffb8",
+   "parts": [
+    "assets/parts/frontend__public__icons__icon-512.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/icons/maskable-512.png",
+   "sha256": "f404f8650fbe49d462e2f55cddf8e6beb889dcc442c4e8617e7241dd72aae920",
+   "parts": [
+    "assets/parts/frontend__public__icons__maskable-512.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/ocr/lang/eng.traineddata.gz",
+   "sha256": "45b4cb346724ac1774f1c36f42f182b887bcdb28ebe63e6fff90ac41f3fcff91",
+   "parts": [
+    "assets/parts/frontend__public__ocr__lang__eng.traineddata.gz.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/ocr/lang/urd.traineddata.gz",
+   "sha256": "9e1860440339543c935fca7cee2ce5ac742b1d1249c4ba5982385ce19d23096f",
+   "parts": [
+    "assets/parts/frontend__public__ocr__lang__urd.traineddata.gz.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/splash/splash-1170x2532.png",
+   "sha256": "748e474a37fc3d91dcb65c618c4ddd0fd98412e7c6f32442d9e51e9a70c9f714",
+   "parts": [
+    "assets/parts/frontend__public__splash__splash-1170x2532.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/splash/splash-1290x2796.png",
+   "sha256": "d385284c0df45e88c7a29bb2ba8ac85512b81f9a1c1d8245f4cc73cf3821ecf9",
+   "parts": [
+    "assets/parts/frontend__public__splash__splash-1290x2796.png.b64"
+   ]
+  },
+  {
+   "path": "frontend/public/splash/splash-2048x2732.png",
+   "sha256": "79be5df5f481da064e94d358892b9980c88fe733ce3d9c49608409c60ae565b5",
+   "parts": [
+    "assets/parts/frontend__public__splash__splash-2048x2732.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/drawable-nodpi/splash_icon.png",
+   "sha256": "2dff46c463232e7a5e83c1a4f4aefabd46df5ef4ce5d2abbf0b35a2f172c1a70",
+   "parts": [
+    "assets/parts/mobile__android__res__drawable-nodpi__splash_icon.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-hdpi/ic_launcher.png",
+   "sha256": "3a2d22b1250db752fa05045d281afbf0eb1a08d7c37550d32cf9710040b20872",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-hdpi__ic_launcher.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-hdpi/ic_launcher_round.png",
+   "sha256": "3a2d22b1250db752fa05045d281afbf0eb1a08d7c37550d32cf9710040b20872",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-hdpi__ic_launcher_round.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-mdpi/ic_launcher.png",
+   "sha256": "1ebd07f7f0a9dcf637b532569e5b31647d618875a74e173c8cb8791904da30f9",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-mdpi__ic_launcher.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-mdpi/ic_launcher_round.png",
+   "sha256": "1ebd07f7f0a9dcf637b532569e5b31647d618875a74e173c8cb8791904da30f9",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-mdpi__ic_launcher_round.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-xhdpi/ic_launcher.png",
+   "sha256": "feb6775df315eb6e32242ddf65d4b682a8425ddec48b69da58c67ce50f9a7785",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-xhdpi__ic_launcher.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-xhdpi/ic_launcher_round.png",
+   "sha256": "feb6775df315eb6e32242ddf65d4b682a8425ddec48b69da58c67ce50f9a7785",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-xhdpi__ic_launcher_round.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-xxhdpi/ic_launcher.png",
+   "sha256": "1c4e395c5fc7320c4e90cbbd0028591b9894e5899eddfaf1a46e0dfd9c72941a",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-xxhdpi__ic_launcher.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-xxhdpi/ic_launcher_round.png",
+   "sha256": "1c4e395c5fc7320c4e90cbbd0028591b9894e5899eddfaf1a46e0dfd9c72941a",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-xxhdpi__ic_launcher_round.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-xxxhdpi/ic_launcher.png",
+   "sha256": "a650c98dfefffc03e4d12544f1dcd4d0d7bb5eb902d048ccff05d7b636418d21",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-xxxhdpi__ic_launcher.png.b64"
+   ]
+  },
+  {
+   "path": "mobile/android/res/mipmap-xxxhdpi/ic_launcher_round.png",
+   "sha256": "a650c98dfefffc03e4d12544f1dcd4d0d7bb5eb902d048ccff05d7b636418d21",
+   "parts": [
+    "assets/parts/mobile__android__res__mipmap-xxxhdpi__ic_launcher_round.png.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Anton-400.woff2",
+   "sha256": "d0fa07ff63dd60cbc0e2f58e29c802dca2a5ae0276c999f59c6111ab7bbaec3b",
+   "parts": [
+    "assets/parts/templates__fonts__Anton-400.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/ArchivoBlack-400.woff2",
+   "sha256": "25f33e61cf995abd6be62931cf03bf427286259177b43618cc410ee0157cfd30",
+   "parts": [
+    "assets/parts/templates__fonts__ArchivoBlack-400.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/BebasNeue-400.woff2",
+   "sha256": "a7c90c89240c134f7fdd33d40c000ec90b79d675ea53e8cc5a6d423c073de412",
+   "parts": [
+    "assets/parts/templates__fonts__BebasNeue-400.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Caveat-700.woff2",
+   "sha256": "15f9638095ad5ec9816f93d66805ca1a87e71dc5a76b596bfce1c78d4704c405",
+   "parts": [
+    "assets/parts/templates__fonts__Caveat-700.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/CormorantGaramond.ttf",
+   "sha256": "b20b7d9626dd956b2c5e558692ad328b1f19e3275e2782db4fa07670d83f35e0",
+   "parts": [
+    "assets/parts/templates__fonts__CormorantGaramond.ttf.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/DMSerif-400.woff2",
+   "sha256": "fdf61e20fd2c0108e0ea28da4daca0035205b4b7fc031a3974b865b704de160a",
+   "parts": [
+    "assets/parts/templates__fonts__DMSerif-400.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Inter.ttf",
+   "sha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031",
+   "parts": [
+    "assets/parts/templates__fonts__Inter.ttf.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/JetBrainsMono-500.woff2",
+   "sha256": "83c005d49d8a6a50474c73a5a36ac0468076e9c4a29da7bdb14995d80560a5be",
+   "parts": [
+    "assets/parts/templates__fonts__JetBrainsMono-500.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/JetBrainsMono-700.woff2",
+   "sha256": "83c005d49d8a6a50474c73a5a36ac0468076e9c4a29da7bdb14995d80560a5be",
+   "parts": [
+    "assets/parts/templates__fonts__JetBrainsMono-700.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Montserrat.ttf",
+   "sha256": "0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7",
+   "parts": [
+    "assets/parts/templates__fonts__Montserrat.ttf.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/NotoNastaliqUrdu.ttf",
+   "sha256": "98a4787f34eb6fde57fb9a1121a8f216301196ab0da98ea110cad581be8abbcd",
+   "parts": [
+    "assets/parts/templates__fonts__NotoNastaliqUrdu.ttf.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Nunito-600.woff2",
+   "sha256": "ba344451eab25b217a165363b1982048a5e5830a0daf36577973955a04cac793",
+   "parts": [
+    "assets/parts/templates__fonts__Nunito-600.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Nunito-800.woff2",
+   "sha256": "ba344451eab25b217a165363b1982048a5e5830a0daf36577973955a04cac793",
+   "parts": [
+    "assets/parts/templates__fonts__Nunito-800.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/PlayfairDisplay.ttf",
+   "sha256": "c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6",
+   "parts": [
+    "assets/parts/templates__fonts__PlayfairDisplay.ttf.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Poppins-600.woff2",
+   "sha256": "f4e80d9dfd374d02989b87a27b5ed4cb78fbb177c27f1478e9a8b0afb7513149",
+   "parts": [
+    "assets/parts/templates__fonts__Poppins-600.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/Poppins-700.woff2",
+   "sha256": "9338e65fc077355c7a87ae0d64cc101e23b9bf8ad78ae65f0f319c857311b526",
+   "parts": [
+    "assets/parts/templates__fonts__Poppins-700.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/SpaceGrotesk-500.woff2",
+   "sha256": "d9147949eb3fcd1930ac78531950f7092a3e419fdf7d743e09fb401842f5f45c",
+   "parts": [
+    "assets/parts/templates__fonts__SpaceGrotesk-500.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/fonts/SpaceGrotesk-700.woff2",
+   "sha256": "d9147949eb3fcd1930ac78531950f7092a3e419fdf7d743e09fb401842f5f45c",
+   "parts": [
+    "assets/parts/templates__fonts__SpaceGrotesk-700.woff2.b64"
+   ]
+  },
+  {
+   "path": "templates/sample-photo.jpg",
+   "sha256": "4b16f79af63e5f3a91404fb2b02f8b86ca3cddcf7306d5c1fc9020cfb425c4d2",
+   "parts": [
+    "assets/parts/templates__sample-photo.jpg.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/bold-poster.png",
+   "sha256": "05f1e45a0593e798573af0f4f77022480c175c9944409930a1cd0ab0d5dee279",
+   "parts": [
+    "assets/parts/templates__thumbs__bold-poster.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/cinematic-fullbleed.png",
+   "sha256": "e1f453833324031dcabd41608f072f52335e24145762d0e93bae91e180e805f3",
+   "parts": [
+    "assets/parts/templates__thumbs__cinematic-fullbleed.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/corporate-grid.png",
+   "sha256": "00e9d11f19bde2d825bd56477017c25839ad35d993bfca329b8ac4b251fe2938",
+   "parts": [
+    "assets/parts/templates__thumbs__corporate-grid.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/dark-tech.png",
+   "sha256": "e1ff57fc674a84189adaa832d4031a19c90d552f61c7db0ba7cc61743e11d75a",
+   "parts": [
+    "assets/parts/templates__thumbs__dark-tech.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/infographic-flow.png",
+   "sha256": "e9148c5a617d095e8b3f8face1564888d10363f56724acba0f487c3aeda195b7",
+   "parts": [
+    "assets/parts/templates__thumbs__infographic-flow.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/luxury-classic.png",
+   "sha256": "28038b15e71f209732f594e6641d3226241dfe2a9e475a6f66faf85f3040f141",
+   "parts": [
+    "assets/parts/templates__thumbs__luxury-classic.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/magazine-asymmetric.png",
+   "sha256": "bd7453ed157527b7351bd9331058ece82f4a3a57a07b98a2243e74bab34e4d85",
+   "parts": [
+    "assets/parts/templates__thumbs__magazine-asymmetric.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/minimal-editorial.png",
+   "sha256": "82f0d78a38767d0c48facabe05c9384f4db94d134a44045a63d3c19884d99978",
+   "parts": [
+    "assets/parts/templates__thumbs__minimal-editorial.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/neo-brutalist.png",
+   "sha256": "9150fd3acc479d37699e70eab6b8d98cdbe8f50a13bf86381003556f0b1c10d6",
+   "parts": [
+    "assets/parts/templates__thumbs__neo-brutalist.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/organic-handmade.png",
+   "sha256": "ca9246378011fb97b961c5fcc3d0ce9986b0ea163f8da481300923276db6203a",
+   "parts": [
+    "assets/parts/templates__thumbs__organic-handmade.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/retro-geometric.png",
+   "sha256": "67f226a2d797b34b9a5065906b6c563347448f19d66d8f95c8e6634b1888a7f1",
+   "parts": [
+    "assets/parts/templates__thumbs__retro-geometric.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/sidebar-navigator.png",
+   "sha256": "09015168d01a8f3bc2c2944f8266710fb28716d9d2d7219d88dd1f0abd68913c",
+   "parts": [
+    "assets/parts/templates__thumbs__sidebar-navigator.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/soft-rounded.png",
+   "sha256": "176a1f237f14e162cb39d761644577a9b076966fd00563ed27c8d4c80fd7472c",
+   "parts": [
+    "assets/parts/templates__thumbs__soft-rounded.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/split-screen.png",
+   "sha256": "07d508cfa1009868d3314a5a6d84f5c8e93b1dbb6a21dacc702e4f7f64706935",
+   "parts": [
+    "assets/parts/templates__thumbs__split-screen.png.b64"
+   ]
+  },
+  {
+   "path": "templates/thumbs/swiss-grid.png",
+   "sha256": "e698c7ba1817c492c5e2cee5cf7a0aefaaff44326de58ce904190b718f547fcf",
+   "parts": [
+    "assets/parts/templates__thumbs__swiss-grid.png.b64"
+   ]
+  }
+ ]
+}

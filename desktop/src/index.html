@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Property Brochure</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    background: linear-gradient(145deg, #123f7d 0%, #0b2a5b 55%, #071c3f 100%);
+    color: #f4ecd8; text-align: center; padding: 32px;
+  }
+  .card { max-width: 520px; }
+  .roof { width: 72px; height: 40px; margin: 0 auto 18px; }
+  h1 { font-size: 30px; margin: 0 0 8px; font-weight: 650; letter-spacing: .2px; }
+  p { margin: 0; color: #cfe4ff; font-size: 15px; line-height: 1.55; }
+  .spinner {
+    width: 34px; height: 34px; margin: 26px auto 0; border-radius: 50%;
+    border: 3px solid rgba(232, 199, 102, .25); border-top-color: #e8c766;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .error { color: #ffd9d2; white-space: pre-wrap; text-align: left; font-size: 14px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <svg class="roof" viewBox="0 0 96 54" aria-hidden="true">
+      <path d="M8 44 L48 10 L88 44" fill="none" stroke="#e8c766" stroke-width="7"
+            stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="42" y="34" width="12" height="16" rx="6" fill="#e8c766"/>
+    </svg>
+    <h1>Property Brochure</h1>
+    <p id="status">Starting the app on this computer&hellip;<br />
+       The first start can take a little longer.</p>
+    <div class="spinner" id="spinner"></div>
+  </div>
+<script>
+  // Called from Rust (window.eval) if the sidecar fails to start.
+  window.showStartupError = function (message) {
+    var status = document.getElementById('status');
+    status.textContent = message;
+    status.className = 'error';
+    document.getElementById('spinner').style.display = 'none';
+  };
+</script>
+</body>
+</html>

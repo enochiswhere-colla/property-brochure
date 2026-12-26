@@ -1,0 +1,3193 @@
+import hashlib, io, json, os, re, secrets, shutil, smtplib, threading, time, zipfile
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from fastapi import FastAPI, Depends, Request, UploadFile, File, Form, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, FileResponse
+from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import select, func
+from sqlalchemy.orm import Session
+from . import config, models, security, extraction, brochure as brochure_mod, ai as ai_mod
+from . import watermark_service as wm
+from .db import get_db, init_db, SessionLocal
+from .images import process_image, transform_image, phash_distance
+from .parser import (parse_text, clean_description, generate_description, detect_branding,
+                     completeness as calc_completeness, split_features, missing_fields)
+from .utils import field as make_field, format_pkr
+
+app = FastAPI(title="Property Brochure API", version=config.VERSION, docs_url="/api/docs", openapi_url="/api/openapi.json")
+
+app.add_middleware(CORSMiddleware, allow_origin_regex=r"(https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?|https://appassets\.androidplatform\.net)",
+                   allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' data: blob:; "
+        "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+    resp.headers["X-Request-ID"] = secrets.token_hex(8)
+    return resp
+
+class ApiError(Exception):
+    def __init__(self, status, detail, code="error", fix="", extraction=None):
+        self.status, self.detail, self.code, self.fix = status, detail, code, fix
+        self.extraction = extraction
+
+@app.exception_handler(ApiError)
+async def api_error_handler(_, e: ApiError):
+    content = {"detail": e.detail, "code": e.code, "fix": e.fix}
+    if e.extraction is not None:
+        content["extraction"] = e.extraction
+    return JSONResponse(status_code=e.status, content=content)
+
+def err(status, detail, code="error", fix="", extraction=None):
+    raise ApiError(status, detail, code, fix, extraction)
+
+@app.exception_handler(Exception)
+async def unhandled_handler(_, e: Exception):
+    import logging
+    logging.getLogger("app").exception("Unhandled error")
+    return JSONResponse(status_code=500, content={
+        "detail": "Something went wrong on the server.", "code": "server_error",
+        "fix": "Try again. If it keeps failing, restart the app and check the server log."})
+
+async def _read_capped(file: UploadFile, cap: int) -> bytes:
+    chunks, total = [], 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk: break
+        total += len(chunk)
+        if total > cap:
+            err(413, "File is too large.", "too_large",
+                f"Upload a file under {cap // (1024 * 1024)} MB.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+def _clear_rendered(db, brochure_ids):
+    for bid in brochure_ids:
+        b = db.get(models.Brochure, bid)
+        if b: b.rendered = {}
+
+def _invalidate_rendered(db, property_id=None, profile_id=None,
+                         org_id=None, brochure_id=None):
+    """Central stale-render invalidation: call on every mutation that
+    can change brochure output (image/profile/branding/enhance/clean).
+    Caller commits."""
+    return wm.invalidate_rendered(db, property_id=property_id,
+                                  profile_id=profile_id, org_id=org_id,
+                                  brochure_id=brochure_id)
+
+def _coerce_numeric(k, v):
+    if v in (None, ""): return v
+    try:
+        n = float(str(v).replace(",", ""))
+        return int(n) if n == int(n) else n
+    except Exception:
+        err(400, f"'{k}' must be a number.", "validation",
+            f"Enter {k.replace('_', ' ')} as a number, for example 4 or 5.5.")
+
+KNOWN_FIELDS = {
+    "title", "category", "purpose", "price_amount", "price_currency", "price_period",
+    "price_per_unit", "city", "area_name", "address", "country", "area_value", "area_unit",
+    "covered_area", "covered_area_unit",
+    "bedrooms", "bathrooms", "kitchens", "floors", "lounges", "drawing_rooms",
+    "servant_rooms", "parking", "construction_status", "construction_year",
+    "finish", "description_original", "description_clean", "latitude", "longitude",
+    "listing_id", "agent_name", "agency_name", "agent_phone", "map_url",
+}
+NUMERIC_FIELDS = {"price_amount", "area_value", "covered_area", "bedrooms", "bathrooms", "kitchens",
+                  "floors", "lounges", "drawing_rooms", "servant_rooms", "parking",
+                  "construction_year", "latitude", "longitude"}
+
+def _aware(dt):
+    if dt is None: return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+# ---------- helpers ----------
+def audit(db, user, action, detail=""):
+    db.add(models.AuditLog(org_id=user.org_id, user_id=user.id, action=action, detail=detail[:1000]))
+
+def current_user(request: Request, db: Session = Depends(get_db)) -> models.User:
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("bearer "):
+        err(401, "You are not signed in.", "unauthorized", "Sign in again.")
+    data = security.decode_token(auth[7:], "access")
+    if not data: err(401, "Your session has expired.", "unauthorized", "Sign in again.")
+    user = db.get(models.User, data["sub"])
+    if not user: err(401, "Account not found.", "unauthorized", "Sign in again.")
+    return user
+
+def require_role(user, *roles):
+    if user.role not in roles:
+        err(403, "Your role does not allow this action.", "forbidden", f"Ask an {' or '.join(roles)} in your organization.")
+
+def org_get(db, model, obj_id, user, label="Item"):
+    obj = db.get(model, obj_id)
+    if not obj or obj.org_id != user.org_id:
+        err(404, f"{label} not found.", "not_found", "It may have been deleted, or belongs to another organization.")
+    return obj
+
+def org_get_brochure(db, brochure_id, user, allow_deleted=False):
+    """Brochure by id within the org. A soft-deleted brochure is gone
+    (404) for every use except restore-delete."""
+    b = org_get(db, models.Brochure, brochure_id, user, "Brochure")
+    if b.deleted_at and not allow_deleted:
+        err(404, "Brochure not found.", "not_found",
+            "It may have been deleted, or belongs to another organization.")
+    return b
+
+def org_dir(org_id: str) -> Path:
+    p = config.DATA_DIR / "orgs" / org_id
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+def rel(p: Path) -> str: return str(Path(p).resolve().relative_to(config.DATA_DIR.resolve()))
+def abs_path(rel_path: str, org_id: str) -> Path:
+    p = (config.DATA_DIR / rel_path).resolve()
+    base = (config.DATA_DIR / "orgs" / org_id).resolve()
+    if base not in p.parents and p != base:
+        err(403, "File access denied.", "forbidden", "That file does not belong to your organization.")
+    return p
+
+def user_json(u): return {"id": u.id, "name": u.name, "email": u.email, "role": u.role, "org_id": u.org_id}
+def org_json(o): return {"id": o.id, "name": o.name}
+def profile_json(p):
+    return {"id": p.id, "name": p.name, "tagline": p.tagline, "phones": p.phones or [],
+            "whatsapp": p.whatsapp, "email": p.email, "address": p.address, "website": p.website,
+            "social": p.social or {}, "colors": p.colors or {}, "font": p.font, "footer": p.footer,
+            "language": p.language, "default_template": p.default_template,
+            "logo_url": f"/api/profiles/{p.id}/logo-file" if p.logo_path else None}
+def profile_snapshot(p):
+    if not p: return None
+    snap = profile_json(p); snap["logo_path"] = p.logo_path
+    return snap
+def _wm_status_out(im) -> str:
+    """Checker contract: clean|watermarked|manual_review|processing.
+    An unchecked photo (no stored verdict yet) reports processing."""
+    s = getattr(im, "wm_status", "") or ""
+    return s if s in ("clean", "watermarked", "manual_review") \
+        else "processing"
+
+def _wm_class_out(im) -> str:
+    c = getattr(im, "wm_class", "") or ""
+    return c if c in ("platform", "own_branding", "uncertain", "none") \
+        else "none"
+
+def _enhanced_out(im) -> bool:
+    return bool(getattr(im, "enhanced_path", None)
+                and (getattr(im, "enhance_base", "") or "")
+                == wm.base_rel_path(im)
+                and (getattr(im, "enhance_applied", None) or []))
+
+def _replacement_out(im) -> dict:
+    src = getattr(im, "replacement_source", "") or ""
+    candidate_id = src.split(":", 1)[1] if src.startswith("image:") else None
+    return {"available": (getattr(im, "replacement_status", "") or "")
+            in ("offered", "accepted"),
+            "candidate_id": candidate_id,
+            "match_confidence": float(
+                getattr(im, "replacement_confidence", 0.0) or 0.0)}
+
+def image_json(im):
+    cleaned = bool(getattr(im, "cleaned_path", None))
+    return {"id": im.id, "property_id": im.property_id, "url": f"/api/images/{im.id}/file",
+            "thumb_url": f"/api/images/{im.id}/thumb", "width": im.width, "height": im.height,
+            "bytes": im.bytes, "caption": im.caption, "included": im.included, "is_main": im.is_main,
+            "sort_order": im.sort_order, "warnings": im.warnings or [], "source": im.source,
+            # watermark auto-clean contract (workstream C)
+            "clean_status": getattr(im, "clean_status", "none") or "none",
+            "clean_confidence": float(getattr(im, "clean_confidence", 0.0) or 0.0),
+            "clean_method": getattr(im, "clean_method", "") or "",
+            "clean_progress": float(getattr(im, "clean_progress", 0.0) or 0.0),
+            "clean_coverage": float(getattr(im, "clean_coverage", 0.0) or 0.0),
+            "clean_regions": getattr(im, "clean_regions", None) or [],
+            "clean_error": getattr(im, "clean_error", "") or "",
+            "clean_error_code": getattr(im, "clean_error_code", "") or "",
+            "clean_checked": getattr(im, "clean_updated_at", None) is not None,
+            "clean_cached": bool(getattr(im, "clean_cached", False)),
+            "clean_logo_hash": getattr(im, "clean_logo_hash", "") or "",
+            "verified_clean": ((getattr(im, "wm_evidence", None) or {})
+                               .get("clean_gate") or {}).get("verified_clean"),
+            "damage_gate_pass": ((getattr(im, "wm_evidence", None) or {})
+                                 .get("clean_gate") or {}).get("damage_gate_pass"),
+            "logo_found": any((r or {}).get("type") == "exact_logo"
+                              for r in (getattr(im, "clean_regions", None) or [])),
+            "cleaned_url": f"/api/images/{im.id}/cleaned-file" if cleaned else None,
+            "cleaned_thumb_url": (f"/api/images/{im.id}/cleaned-thumb"
+                                  if getattr(im, "cleaned_thumb_path", None) else None),
+            "original_url": f"/api/images/{im.id}/original-file",
+            "rights_status": wm.normalize_rights(getattr(im, "rights_status", "unknown")),
+            "rights_confirmed": getattr(im, "rights_confirmed_at", None) is not None,
+            "rights_confirmed_at": (im.rights_confirmed_at.isoformat()
+                                    if getattr(im, "rights_confirmed_at", None) else None),
+            "rights_notice": (wm.RIGHTS_NOTICE if (
+                getattr(im, "clean_status", "") == "flagged"
+                and not wm.rights_allow_clean(im)) else ""),
+            "auto_clean": bool(getattr(im, "auto_clean", True)),
+            # Track E/F checker contract: classification / replacement /
+            # enhancement (flat fields kept for other consumers).
+            "wm_status": _wm_status_out(im),
+            "wm_class": _wm_class_out(im),
+            "wm_confidence": float(getattr(im, "wm_confidence", 0.0) or 0.0),
+            "wm_evidence": getattr(im, "wm_evidence", None) or {},
+            "wm_checked": getattr(im, "wm_checked_at", None) is not None,
+            "wm_user_set": bool(getattr(im, "wm_user_set", False)),
+            "replacement": _replacement_out(im),
+            "replacement_status": getattr(im, "replacement_status", "") or "",
+            "replacement_confidence": float(
+                getattr(im, "replacement_confidence", 0.0) or 0.0),
+            "replacement_source": getattr(im, "replacement_source", "") or "",
+            "replacement_needed": wm.replacement_needed(im),
+            "replacement_url": (f"/api/images/{im.id}/replacement-file"
+                                if getattr(im, "replacement_path", None) else None),
+            "replacement_thumb_url": (
+                f"/api/images/{im.id}/replacement-thumb"
+                if getattr(im, "replacement_thumb_path", None) else None),
+            "enhanced": _enhanced_out(im),
+            "enhance_applied": getattr(im, "enhance_applied", None) or [],
+            "enhanced_url": (f"/api/images/{im.id}/enhanced-file"
+                             if _enhanced_out(im) else None),
+            "source_url": getattr(im, "source_url", None),
+            "source_site": getattr(im, "source_site", "") or "",
+            "content_hash": getattr(im, "content_hash", "") or ""}
+def property_json(db, p, imgs=None):
+    if imgs is None:
+        imgs = db.scalars(select(models.PropertyImage).where(models.PropertyImage.property_id == p.id)
+                          .order_by(models.PropertyImage.sort_order)).all()
+    meta = dict(getattr(p, "extraction", None) or {})
+    if not meta:
+        site, adapter, _ = extraction.site_for_url(p.source_url or "")
+        meta = extraction.extraction_metadata(
+            site=site, adapter=adapter, method="url" if p.source_url else "manual",
+            fields=p.fields or {}, photos_count=len(imgs), conflicts=p.conflicts or [],
+            completeness=p.completeness)
+    else:
+        meta["photos_count"] = len(imgs)
+        meta["missing"] = missing_fields(p.fields or {})
+        meta["conflicts"] = p.conflicts or []
+        meta["fields_count"] = extraction.extraction_metadata(
+            fields=p.fields or {})["fields_count"]
+    return {"id": p.id, "source_url": p.source_url, "status": p.status, "warnings": p.warnings or [],
+            "completeness": p.completeness, "conflicts": p.conflicts or [], "fields": p.fields or {},
+            "features": p.features or [], "amenities": p.amenities or [], "nearby": p.nearby or [],
+            "extra_specs": getattr(p, "extra_specs", None) or [],
+            "extraction": meta,
+            "previous_branding": p.previous_branding or {},
+            "extracted_at": p.extracted_at.isoformat() if p.extracted_at else None,
+            "images": [image_json(i) for i in imgs]}
+def brochure_json(b):
+    return {"id": b.id, "property_id": b.property_id, "profile_id": b.profile_id,
+            "template_id": b.template_id, "layout": b.layout, "language": b.language,
+            "status": b.status, "title": b.title, "settings": b.settings or {},
+            "rendered": list((b.rendered or {}).keys()),
+            "deleted": bool(b.deleted_at),
+            "created_at": b.created_at.isoformat() if b.created_at else None,
+            "updated_at": b.updated_at.isoformat() if b.updated_at else None}
+def job_json(j):
+    result = dict(j.result or {})
+    result.pop("detail", None)  # raw exception text never leaves the server
+    if isinstance(result.get("extraction"), dict):
+        result["extraction"] = dict(result["extraction"])
+    return {"id": j.id, "job_id": j.id, "kind": j.kind, "status": j.status, "progress": j.progress,
+            "message": j.message, "property_id": j.property_id, "brochure_id": j.brochure_id,
+            "error": j.error, "fix": j.fix, "result": result,
+            "extraction": result.get("extraction")}
+
+def set_refresh_cookie(resp: Response, token: str):
+    resp.set_cookie("app_refresh", token, httponly=True, samesite="lax",
+                    secure=config.IS_PRODUCTION, max_age=config.REFRESH_TTL_DAYS * 86400, path="/api/auth")
+
+def auth_payload(db, user):
+    org = db.get(models.Organization, user.org_id)
+    return {"access_token": security.make_access(user), "token_type": "bearer",
+            "user": user_json(user), "organization": org_json(org), "role": user.role}
+
+DEFAULT_SETTINGS = {"language": "en", "theme": "light", "retention_days": 365,
+                    "ai": {"enabled": False, "provider": config.AI_PROVIDER, "model": config.AI_MODEL,
+                           "base_url": config.AI_BASE_URL},
+                    "watermark": {"auto_clean": True, "prefer": "auto",
+                                  "confidence_threshold": wm.CONFIDENCE_THRESHOLD,
+                                  "old_logo": {"enabled": False},
+                                  "enhance": {"enabled": False,
+                                              "options": {"exif": True,
+                                                          "exposure": True,
+                                                          "denoise": True,
+                                                          "sharpen": True}},
+                                  "taught_marks": []},
+                    "format": {"currency": "PKR", "locale": "en-PK"}}
+def get_settings(db, org_id):
+    row = db.get(models.Settings, org_id)
+    if not row:
+        row = models.Settings(org_id=org_id, data=dict(DEFAULT_SETTINGS)); db.add(row); db.commit()
+    merged = {**DEFAULT_SETTINGS, **(row.data or {})}
+    merged["ai"] = {**DEFAULT_SETTINGS["ai"], **((row.data or {}).get("ai") or {})}
+    merged["format"] = {**DEFAULT_SETTINGS["format"], **((row.data or {}).get("format") or {})}
+    merged["watermark"] = {**DEFAULT_SETTINGS["watermark"],
+                           **((row.data or {}).get("watermark") or {})}
+    return row, merged
+
+def wm_settings(db, org_id):
+    return get_settings(db, org_id)[1].get("watermark") or {}
+
+# ---------- schemas ----------
+class RegisterIn(BaseModel):
+    org_name: str = Field(min_length=1, max_length=200); name: str = Field(min_length=1, max_length=200)
+    email: EmailStr; password: str = Field(min_length=8, max_length=200)
+class LoginIn(BaseModel): email: EmailStr; password: str
+class ResetRequestIn(BaseModel): email: EmailStr
+class ResetConfirmIn(BaseModel): token: str; new_password: str = Field(min_length=8)
+class DeleteAccountIn(BaseModel): password: str
+class ProfileIn(BaseModel):
+    name: str = ""; tagline: str = ""; phones: list[str] = []; whatsapp: str = ""; email: str = ""
+    address: str = ""; website: str = ""; social: dict = {}; colors: dict = {}; font: str = ""
+    footer: str = ""; language: str = "en"; default_template: str = brochure_mod.DEFAULT_TEMPLATE_ID
+from pydantic import field_validator as _fv
+class _ProfileValidators:
+    pass
+def _validate_profile(body):
+    import re as _re
+    if body.email and not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", body.email):
+        err(400, "That email address does not look valid.", "validation", "Enter a valid email, or leave it blank.")
+    _tid = brochure_mod.normalize_template_id(body.default_template)
+    if _tid is None:
+        err(400, "That design is not available.", "bad_template", "Choose one of the listed designs.")
+    body.default_template = _tid  # legacy design migrates to the v2.5 default
+    if body.language not in ("en", "ur"):
+        err(400, "Language must be 'en' or 'ur'.", "validation", "Choose English or Urdu.")
+    for k, v in (body.colors or {}).items():
+        if v and not _re.match(r"^#[0-9a-fA-F]{3,8}$", str(v)):
+            err(400, f"Colour '{k}' must be a hex colour like #0b63ce.", "validation", "Pick the colour again with the colour picker.")
+    if body.font and body.font not in ("", "serif", "sans") + brochure_mod.FONT_FAMILIES:
+        err(400, "That font is not available.", "validation", "Choose one of the listed fonts.")
+
+class ExtractUrlIn(BaseModel): url: str
+class PasteIn(BaseModel): content: str; kind: str = "text"; source_url: str | None = None
+class ManualIn(BaseModel):
+    fields: dict = {}; features: list = []; amenities: list = []; nearby: list = []
+    extra_specs: list = []
+class CaptureIn(BaseModel):
+    source_url: str | None = None; title: str = ""; html: str | None = None
+    text: str | None = None; image_urls: list[str] = []; captured_at: str | None = None
+    # Photo bytes the user's own browser collected on the open listing page
+    # (data URLs), so photos arrive even when the photo host blocks
+    # server-side downloads. Capped and image-validated on save.
+    image_data: list[str] = []
+class PropertyPatchIn(BaseModel):
+    fields: dict = {}; features: list | None = None; amenities: list | None = None
+    nearby: list | None = None; extra_specs: list | None = None; status: str | None = None
+class AttestIn(BaseModel): authorized: bool
+class ImagePatchIn(BaseModel):
+    caption: str | None = None; included: bool | None = None; is_main: bool | None = None; sort_order: int | None = None
+    rights_status: str | None = None; auto_clean: bool | None = None; confirm_rights: bool | None = None
+    # Track F checker contract: per-image enhancement toggle and
+    # user classification verdict (own_branding keep-teach / platform /
+    # uncertain / none), persisted as a user-set verdict.
+    enhanced: bool | None = None; wm_class: str | None = None
+class CleanIn(BaseModel):
+    confirm_rights: bool = False; prefer: str = "auto"
+class ReorderIn(BaseModel): property_id: str; ordered_ids: list[str]
+class TransformIn(BaseModel): rotate: int = 0; crop: dict | None = None
+class BrandingProposeIn(BaseModel): property_id: str; profile_id: str
+class BrandingApplyIn(BaseModel):
+    property_id: str; profile_id: str; change_ids: list[str] = []
+    attestation: bool = False; add_source_credit: bool = False
+class BrochureIn(BaseModel):
+    property_id: str; profile_id: str | None = None; template_id: str = brochure_mod.DEFAULT_TEMPLATE_ID
+    layout: str = "a4"; language: str = "en"; title: str = ""; settings: dict = {}
+class BrochurePatchIn(BaseModel):
+    template_id: str | None = None; layout: str | None = None; language: str | None = None
+    profile_id: str | None = None; title: str | None = None; settings: dict | None = None; status: str | None = None
+class RenderIn(BaseModel): format: str = "pdf"
+class AiPolishIn(BaseModel): property_id: str
+class PresetIn(BaseModel): name: str; data: dict = {}
+
+# ---------- auth ----------
+_login_attempts: dict = {}
+_rate_hits: dict = {}
+def _rate_limit(key: str, limit: int, window: int = 600):
+    now = time.time()
+    hits = [t for t in _rate_hits.get(key, []) if now - t < window]
+    if len(hits) >= limit:
+        err(429, "Too many attempts.", "rate_limited", "Wait a few minutes and try again.")
+    hits.append(now); _rate_hits[key] = hits
+    if len(_rate_hits) > 5000:
+        for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > window]:
+            _rate_hits.pop(k, None)
+
+@app.post("/api/auth/register")
+def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
+    _rate_limit("register:" + (request.client.host if request.client else "?") + ":" + body.email.lower(), 10)
+    email = body.email.lower()
+    if db.scalar(select(models.User).where(models.User.email == email)):
+        err(409, "An account with this email already exists.", "exists", "Sign in instead, or use password reset.")
+    org = models.Organization(name=body.org_name); db.add(org); db.flush()
+    user = models.User(org_id=org.id, name=body.name, email=email,
+                       password_hash=security.hash_password(body.password), role="owner")
+    db.add(user); db.flush()
+    db.add(models.Settings(org_id=org.id, data=dict(DEFAULT_SETTINGS)))
+    db.add(models.CompanyProfile(org_id=org.id, name=body.org_name))
+    token, jti = security.make_refresh(user); user.refresh_jti = jti
+    audit(db, user, "register", email)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        err(409, "An account with this email already exists.", "exists", "Sign in instead, or use password reset.")
+    resp = JSONResponse(auth_payload(db, user)); set_refresh_cookie(resp, token); return resp
+
+@app.post("/api/auth/login")
+def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    ip = request.client.host if request.client else "?"
+    now = time.time()
+    attempts = [t for t in _login_attempts.get(ip, []) if now - t < 600]
+    if len(attempts) >= 20:
+        err(429, "Too many sign-in attempts.", "rate_limited", "Wait 10 minutes and try again.")
+    user = db.scalar(select(models.User).where(models.User.email == body.email.lower()))
+    if user and user.locked_until and _aware(user.locked_until) > datetime.now(timezone.utc):
+        err(423, "Account temporarily locked after failed sign-ins.", "locked",
+            "Wait 15 minutes or use password reset.")
+    _dummy = "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHRzYWx0c2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG"
+    if not user:
+        try: security.verify_password(body.password, _dummy)
+        except Exception: pass
+    if not user or not security.verify_password(body.password, user.password_hash):
+        attempts.append(now); _login_attempts[ip] = attempts
+        if user:
+            user.failed_logins = (user.failed_logins or 0) + 1
+            if user.failed_logins >= 5:
+                user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=15)
+            db.commit()
+        err(401, "Email or password is incorrect.", "bad_credentials", "Check both and try again, or reset your password.")
+    user.failed_logins = 0; user.locked_until = None
+    token, jti = security.make_refresh(user); user.refresh_jti = jti
+    audit(db, user, "login", ""); db.commit()
+    resp = JSONResponse(auth_payload(db, user)); set_refresh_cookie(resp, token); return resp
+
+@app.post("/api/auth/logout")
+def logout(request: Request, db: Session = Depends(get_db), user=Depends(current_user)):
+    user.refresh_jti = None; audit(db, user, "logout", ""); db.commit()
+    resp = JSONResponse({"message": "Signed out."}); resp.delete_cookie("app_refresh", path="/api/auth"); return resp
+
+def _refresh_origin_ok(origin: str) -> bool:
+    """CSRF guard for the cookie-based refresh: the Origin hostname must
+    be this machine / the LAN / the Android app shell. Hostname is
+    parsed properly, so lookalikes like 10.evil.example or
+    192.168.1.1.evil.example (prefix-regex bypasses) are rejected."""
+    import ipaddress
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(origin or "")
+    except Exception:
+        return False
+    if u.scheme not in ("http", "https") or u.username or u.password:
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    if host in ("localhost", "appassets.androidplatform.net"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    return bool(ip.is_private) and not (
+        ip.is_multicast or ip.is_unspecified or ip.is_reserved)
+
+@app.post("/api/auth/refresh")
+def refresh(request: Request, db: Session = Depends(get_db)):
+    origin = request.headers.get("origin")
+    if origin and not _refresh_origin_ok(origin):
+        err(403, "Cross-site refresh blocked.", "csrf", "Sign in again from the app.")
+    token = request.cookies.get("app_refresh", "")
+    data = security.decode_token(token, "refresh")
+    if not data: err(401, "Session expired.", "unauthorized", "Sign in again.")
+    user = db.get(models.User, data["sub"])
+    if not user or user.refresh_jti != data.get("jti"):
+        err(401, "Session expired or revoked.", "unauthorized", "Sign in again.")
+    new_token, jti = security.make_refresh(user); user.refresh_jti = jti; db.commit()
+    resp = JSONResponse({"access_token": security.make_access(user), "token_type": "bearer"})
+    set_refresh_cookie(resp, new_token); return resp
+
+@app.get("/api/auth/me")
+def me(db: Session = Depends(get_db), user=Depends(current_user)):
+    org = db.get(models.Organization, user.org_id)
+    return {"user": user_json(user), "organization": org_json(org), "role": user.role}
+
+@app.post("/api/auth/password-reset/request")
+def reset_request(body: ResetRequestIn, request: Request, db: Session = Depends(get_db)):
+    _rate_limit("reset:" + (request.client.host if request.client else "?") + ":" + body.email.lower(), 5)
+    user = db.scalar(select(models.User).where(models.User.email == body.email.lower()))
+    if user:
+        token = secrets.token_urlsafe(32)
+        user.reset_token_hash = security.hash_token(token)
+        user.reset_expires = datetime.now(timezone.utc) + timedelta(hours=1)
+        db.commit()
+        text = f"Password reset token (valid 1 hour): {token}\nIf you did not request this, ignore this message."
+        if config.SMTP_HOST:
+            try:
+                msg = EmailMessage(); msg["Subject"] = "Password reset"; msg["From"] = config.SMTP_FROM
+                msg["To"] = user.email; msg.set_content(text)
+                with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=15) as s:
+                    s.starttls()
+                    if config.SMTP_USER: s.login(config.SMTP_USER, config.SMTP_PASSWORD)
+                    s.send_message(msg)
+            except Exception:
+                with open(config.DATA_DIR / "password-reset.log", "a") as f:
+                    f.write(f"{datetime.now(timezone.utc).isoformat()} {user.email} {text}\n")
+        else:
+            # Local/self-hosted mode: admin reads the server log file. Never returned by the API.
+            with open(config.DATA_DIR / "password-reset.log", "a") as f:
+                f.write(f"{datetime.now(timezone.utc).isoformat()} {user.email} {text}\n")
+    return {"message": "If that email has an account, a reset token has been sent (or written to the server log in local mode)."}
+
+@app.post("/api/auth/password-reset/confirm")
+def reset_confirm(body: ResetConfirmIn, db: Session = Depends(get_db)):
+    h = security.hash_token(body.token)
+    user = db.scalar(select(models.User).where(models.User.reset_token_hash == h))
+    if not user or not user.reset_expires or _aware(user.reset_expires) < datetime.now(timezone.utc):
+        err(400, "Reset token is invalid or expired.", "bad_token", "Request a new reset token.")
+    user.password_hash = security.hash_password(body.new_password)
+    user.reset_token_hash = None; user.reset_expires = None; user.failed_logins = 0; user.locked_until = None
+    user.refresh_jti = None; audit(db, user, "password_reset", ""); db.commit()
+    return {"message": "Password updated. Sign in with the new password."}
+
+@app.delete("/api/auth/account")
+def delete_account(body: DeleteAccountIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner")
+    if not security.verify_password(body.password, user.password_hash):
+        err(401, "Password is incorrect.", "bad_credentials", "Enter your current password to delete the account.")
+    org_id = user.org_id
+    org = db.get(models.Organization, org_id)
+    db.delete(org); db.commit()
+    shutil.rmtree(config.DATA_DIR / "orgs" / org_id, ignore_errors=True)
+    resp = JSONResponse({"message": "Account and organization data deleted."})
+    resp.delete_cookie("app_refresh", path="/api/auth"); return resp
+
+# ---------- dashboard / settings / audit ----------
+@app.get("/api/health")
+def health(db: Session = Depends(get_db)):
+    try:
+        db.execute(select(func.count()).select_from(models.Organization)); dbok = "ok"
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "degraded", "version": config.VERSION, "db": "error"})
+    return {"status": "ok", "version": config.VERSION, "db": dbok}
+
+@app.get("/api/dashboard")
+def dashboard(db: Session = Depends(get_db), user=Depends(current_user)):
+    oid = user.org_id
+    def count(model, *conds):
+        return db.scalar(select(func.count()).select_from(model).where(model.org_id == oid, *conds)) or 0
+    storage = 0
+    base = config.DATA_DIR / "orgs" / oid
+    if base.exists():
+        storage = sum(f.stat().st_size for f in base.rglob("*") if f.is_file())
+    recent_b = db.scalars(select(models.Brochure).where(models.Brochure.org_id == oid,
+                          models.Brochure.deleted_at.is_(None))
+                          .order_by(models.Brochure.updated_at.desc()).limit(10)).all()
+    recent_p = db.scalars(select(models.Property).where(models.Property.org_id == oid)
+                          .order_by(models.Property.updated_at.desc()).limit(10)).all()
+    return {"counts": {"brochures": count(models.Brochure, models.Brochure.deleted_at.is_(None)),
+                       "drafts": count(models.Brochure, models.Brochure.status == "draft", models.Brochure.deleted_at.is_(None)),
+                       "properties": count(models.Property), "images": count(models.PropertyImage)},
+            "recent_brochures": [brochure_json(b) for b in recent_b],
+            "recent_properties": [property_json(db, p) for p in recent_p],
+            "usage": {"storage_bytes": storage}}
+
+def _settings_out(settings: dict) -> dict:
+    """Settings as the API returns them: stored file paths for the old
+    logo / taught marks are server-internal and never exposed (they are
+    managed only through their dedicated endpoints)."""
+    import copy
+    out = copy.deepcopy(settings or {})
+    wmcfg = out.get("watermark")
+    if isinstance(wmcfg, dict):
+        if isinstance(wmcfg.get("old_logo"), dict):
+            wmcfg["old_logo"].pop("logo_path", None)
+        for mark in wmcfg.get("taught_marks") or []:
+            if isinstance(mark, dict):
+                mark.pop("logo_path", None)
+    return out
+
+@app.get("/api/settings")
+def get_settings_ep(db: Session = Depends(get_db), user=Depends(current_user)):
+    return _settings_out(get_settings(db, user.org_id)[1])
+
+# Generic settings are allow-listed key by key. In particular the
+# watermark old-logo / taught-marks records (which carry stored file
+# paths that later get read/unlinked) can NEVER be set here; they have
+# dedicated upload/delete endpoints. Unknown keys are ignored.
+_SETTINGS_AI_KEYS = {"enabled", "provider", "model", "base_url"}
+_SETTINGS_FORMAT_KEYS = {"currency", "locale"}
+_SETTINGS_WM_KEYS = {"auto_clean", "prefer", "confidence_threshold", "enhance"}
+_SETTINGS_ENHANCE_OPTION_KEYS = {"exif", "exposure", "denoise", "sharpen"}
+
+def _settings_str(v, limit=500):
+    return str(v)[:limit] if isinstance(v, str) else None
+
+@app.put("/api/settings")
+def put_settings(body: dict, db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    if not isinstance(body, dict):
+        err(400, "Settings must be an object.", "validation", "Send the settings to change.")
+    row, current = get_settings(db, user.org_id)
+    enhance_changed = False
+    for k, v in body.items():
+        if k == "ai" and isinstance(v, dict):
+            ai = dict(current.get("ai") or {})
+            for ak, av in v.items():
+                if ak not in _SETTINGS_AI_KEYS:
+                    continue
+                if ak == "enabled":
+                    ai[ak] = bool(av)
+                elif ak == "provider":
+                    if av not in ("", "ollama", "local", "huggingface", "hf",
+                                  "custom", "openai-compatible"):
+                        err(400, "AI provider must be ollama, huggingface or custom.",
+                            "validation", "Choose a provider from the list.")
+                    ai[ak] = av
+                else:
+                    sv = _settings_str(av)
+                    if sv is None:
+                        err(400, f"AI {ak} must be text.", "validation",
+                            "Enter the value as text.")
+                    ai[ak] = sv
+            current["ai"] = ai
+        elif k == "format" and isinstance(v, dict):
+            fmt = dict(current.get("format") or {})
+            for fk, fv in v.items():
+                if fk in _SETTINGS_FORMAT_KEYS and isinstance(fv, str):
+                    fmt[fk] = fv[:50]
+            current["format"] = fmt
+        elif k == "watermark" and isinstance(v, dict):
+            wmcfg = dict(current.get("watermark") or {})
+            for wk, wv in v.items():
+                if wk not in _SETTINGS_WM_KEYS:
+                    continue  # old_logo/taught_marks/logo_path: never here
+                if wk == "auto_clean":
+                    wmcfg[wk] = bool(wv)
+                elif wk == "prefer":
+                    if wv not in ("auto", "fast", "ai"):
+                        err(400, "Cleaning preference must be auto, fast or ai.",
+                            "validation", "Choose Auto, Fast or AI.")
+                    wmcfg[wk] = wv
+                elif wk == "confidence_threshold":
+                    try:
+                        fv = float(wv)
+                        if not (0.0 <= fv <= 1.0): raise ValueError
+                    except Exception:
+                        err(400, "Confidence threshold must be between 0 and 1.",
+                            "validation", "Enter a value like 0.65.")
+                    wmcfg[wk] = fv
+                elif wk == "enhance" and isinstance(wv, dict):
+                    enh = dict(wmcfg.get("enhance") or {})
+                    if "enabled" in wv:
+                        enh["enabled"] = bool(wv["enabled"])
+                        enhance_changed = True
+                    if isinstance(wv.get("options"), dict):
+                        opts = dict(enh.get("options") or {})
+                        for ok_, ov in wv["options"].items():
+                            if ok_ in _SETTINGS_ENHANCE_OPTION_KEYS:
+                                opts[ok_] = bool(ov)
+                        enh["options"] = opts
+                        enhance_changed = True
+                    wmcfg["enhance"] = enh
+            current["watermark"] = wmcfg
+        elif k == "retention_days":
+            try:
+                if isinstance(v, bool): raise ValueError
+                iv = int(v)
+                if iv < 0 or iv > 3650: raise ValueError
+            except Exception:
+                err(400, "Retention days must be a whole number between 0 and 3650.", "validation", "Enter a number of days, for example 90.")
+            current[k] = iv
+        elif k == "language":
+            if v not in ("en", "ur"):
+                err(400, "Language must be 'en' or 'ur'.", "validation", "Choose English or Urdu.")
+            current[k] = v
+        elif k == "theme":
+            if v not in ("light", "dark"):
+                err(400, "Theme must be 'light' or 'dark'.", "validation",
+                    "Choose Light or Dark.")
+            current[k] = v
+        # unknown top-level keys are ignored (allow-list)
+    if enhance_changed:
+        _invalidate_rendered(db, org_id=user.org_id)
+    row.data = current; audit(db, user, "settings_update", ""); db.commit()
+    return _settings_out(current)
+
+@app.get("/api/audit")
+def audit_list(db: Session = Depends(get_db), user=Depends(current_user)):
+    rows = db.scalars(select(models.AuditLog).where(models.AuditLog.org_id == user.org_id)
+                      .order_by(models.AuditLog.created_at.desc()).limit(200)).all()
+    return [{"action": r.action, "detail": r.detail,
+             "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
+
+# ---------- profiles / presets ----------
+@app.get("/api/profiles")
+def list_profiles(db: Session = Depends(get_db), user=Depends(current_user)):
+    return [profile_json(p) for p in db.scalars(
+        select(models.CompanyProfile).where(models.CompanyProfile.org_id == user.org_id)).all()]
+
+@app.post("/api/profiles")
+def create_profile(body: ProfileIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    _validate_profile(body)
+    p = models.CompanyProfile(org_id=user.org_id, **body.model_dump()); db.add(p); db.commit()
+    return profile_json(p)
+
+@app.get("/api/profiles/{profile_id}")
+def get_profile(profile_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    return profile_json(org_get(db, models.CompanyProfile, profile_id, user, "Profile"))
+
+@app.put("/api/profiles/{profile_id}")
+def update_profile(profile_id: str, body: ProfileIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    _validate_profile(body)
+    p = org_get(db, models.CompanyProfile, profile_id, user, "Profile")
+    for k, v in body.model_dump().items(): setattr(p, k, v)
+    _invalidate_rendered(db, profile_id=p.id)
+    db.commit(); return profile_json(p)
+
+@app.delete("/api/profiles/{profile_id}")
+def delete_profile(profile_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    p = org_get(db, models.CompanyProfile, profile_id, user, "Profile")
+    logo = p.logo_path
+    for b in db.scalars(select(models.Brochure).where(models.Brochure.profile_id == p.id)).all():
+        b.profile_id = None
+        b.rendered = {}
+    db.delete(p); db.commit()
+    if logo:
+        try: abs_path(logo, user.org_id).unlink(missing_ok=True)
+        except Exception: pass
+    return {"message": "Profile deleted."}
+
+@app.post("/api/profiles/{profile_id}/logo")
+async def upload_logo(profile_id: str, file: UploadFile = File(...),
+                      db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.CompanyProfile, profile_id, user, "Profile")
+    data = await _read_capped(file, 5 * 1024 * 1024)
+    if len(data) > 5 * 1024 * 1024:
+        err(413, "Logo is larger than 5 MB.", "too_large", "Upload a smaller logo file.")
+    dest = org_dir(user.org_id) / "logos"; dest.mkdir(exist_ok=True)
+    try:
+        result = process_image(data, dest, f"logo-{p.id[:8]}")
+    except ValueError as e:
+        err(400, str(e), "bad_image", "Upload a PNG, JPEG or WebP logo.")
+    from PIL import Image
+    has_transparency = False; warnings = []
+    try:
+        im = Image.open(io.BytesIO(data))
+        has_transparency = im.mode in ("RGBA", "LA") or "transparency" in im.info
+        if not has_transparency:
+            warnings.append("Logo has no transparency; it will show with its background rectangle. "
+                            "A transparent PNG usually looks better.")
+    except Exception: pass
+    # Keep original for logos (transparency), optimized copy otherwise
+    p.logo_path = rel(result["original"] if has_transparency else result["optimized"])
+    _invalidate_rendered(db, profile_id=p.id)
+    db.commit()
+    return {"logo_url": f"/api/profiles/{p.id}/logo-file", "has_transparency": has_transparency,
+            "warnings": warnings}
+
+@app.get("/api/profiles/{profile_id}/logo-file")
+def logo_file(profile_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.CompanyProfile, profile_id, user, "Profile")
+    if not p.logo_path: err(404, "No logo uploaded.", "not_found", "Upload a logo first.")
+    path = abs_path(p.logo_path, user.org_id)
+    if not path.exists(): err(404, "Logo file is missing.", "not_found", "Upload the logo again.")
+    return FileResponse(path)
+
+@app.get("/api/brand-presets")
+def list_presets(db: Session = Depends(get_db), user=Depends(current_user)):
+    return [{"id": p.id, "name": p.name, "data": p.data} for p in db.scalars(
+        select(models.BrandPreset).where(models.BrandPreset.org_id == user.org_id)).all()]
+
+@app.post("/api/brand-presets")
+def create_preset(body: PresetIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = models.BrandPreset(org_id=user.org_id, name=body.name, data=body.data); db.add(p); db.commit()
+    return {"id": p.id, "name": p.name, "data": p.data}
+
+@app.delete("/api/brand-presets/{preset_id}")
+def delete_preset(preset_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.BrandPreset, preset_id, user, "Preset"); db.delete(p); db.commit()
+    return {"message": "Preset deleted."}
+
+# ---------- demo data (explicit user action only) ----------
+DEMO_PROFILE_NAME = "Demo Company (Sample)"
+@app.post("/api/demo/load")
+def load_demo_data(db: Session = Depends(get_db), user=Depends(current_user)):
+    """Clearly-labelled OPTIONAL demo data. Nothing is seeded at registration
+    or startup; this runs only when the user explicitly asks for demo data.
+    Idempotent: calling again returns the existing demo profile/property."""
+    profile = db.scalar(select(models.CompanyProfile).where(
+        models.CompanyProfile.org_id == user.org_id,
+        models.CompanyProfile.name == DEMO_PROFILE_NAME))
+    if not profile:
+        profile = models.CompanyProfile(
+            org_id=user.org_id, name=DEMO_PROFILE_NAME,
+            tagline="Sample tagline — replace with your own",
+            phones=["0300 0000000"], whatsapp="0300 0000000",
+            email="demo@example.com", address="Sample Street, Lahore",
+            website="https://example.com", social={},
+            colors={"primary": "#0b3d91", "secondary": "#e8effa", "accent": "#0b63ce"},
+            footer="Sample footer text")
+        db.add(profile); db.flush()
+    prop = None
+    for cand in db.scalars(select(models.Property).where(
+            models.Property.org_id == user.org_id)).all():
+        if str((cand.fields or {}).get("title", {}).get("value", "")).startswith("Sample:"):
+            prop = cand; break
+    if not prop:
+        def f(v): return make_field(v, "manual", "demo", 1.0, verified=True)
+        prop = models.Property(org_id=user.org_id, status="ready", completeness=1.0, fields={
+            "title": f("Sample: 5 Marla House for Sale in DHA Phase 6, Lahore"),
+            "category": f("house"), "purpose": f("sale"),
+            "price_amount": f(25000000), "price_currency": f("PKR"),
+            "city": f("Lahore"), "area_name": f("DHA Phase 6"),
+            "address": f("Sample Street, DHA Phase 6, Lahore"),
+            "area_value": f(5), "area_unit": f("marla"),
+            "bedrooms": f(4), "bathrooms": f(4), "kitchens": f(1),
+            "floors": f(2), "parking": f(1),
+            "description_clean": f("Sample description. This is demo data created only "
+                                   "because you asked for it; replace it with a real listing.")},
+            features=[f("Terrace"), f("Near Park")], amenities=[], nearby=[])
+        db.add(prop); db.flush()
+    audit(db, user, "demo_load", "explicit demo data request"); db.commit()
+    return {"demo": True,
+            "message": "Demo (sample) profile and property loaded. Edit or delete them any time.",
+            "profile": profile_json(profile), "property": property_json(db, prop)}
+
+# ---------- properties & extraction ----------
+def _field_dicts(items, source, source_ref=""):
+    out = []
+    for f in items or []:
+        if isinstance(f, dict):
+            out.append(f)
+        elif f:
+            out.append(make_field(f, source, source_ref, 0.8))
+    return out
+
+
+def save_extracted(db, user, result, source_url=None, method="url", cancel_check=None):
+    fields = dict(result.get("fields") or {})
+    # Split features/amenities/nearby even if a caller merged them.
+    feat_vals = [f.get("value") if isinstance(f, dict) else f
+                 for f in (result.get("features") or [])]
+    features, amenities, nearby = split_features(feat_vals)
+    for name in (result.get("amenities") or []):
+        v = name.get("value") if isinstance(name, dict) else name
+        if v and v not in amenities and v not in nearby:
+            amenities.append(v)
+    for name in (result.get("nearby") or []):
+        v = name.get("value") if isinstance(name, dict) else name
+        if v and v not in nearby:
+            nearby.append(v)
+    if "description_clean" not in fields:
+        desc = generate_description(fields, features + amenities)
+        if desc:
+            fields["description_clean"] = make_field(
+                desc, "ai_derived", "rule-template", 0.6, original_text="")
+    source_label = {"url": "url", "paste_text": "pasted_text", "paste_html": "pasted_html",
+                    "upload_html": "upload", "bookmarklet_capture": "bookmarklet_capture",
+                    "manual": "manual"}.get(method, method)
+    warnings = list(result.get("warnings") or [])
+    prop = models.Property(
+        org_id=user.org_id, source_url=source_url or result.get("source_url"),
+        fields=fields,
+        features=_field_dicts(features, source_label, source_url or ""),
+        amenities=_field_dicts(amenities, source_label, source_url or ""),
+        nearby=_field_dicts(nearby, source_label, source_url or ""),
+        extra_specs=result.get("extra_specs") or [],
+        extraction=result.get("extraction") or {},
+        previous_branding=result.get("previous_branding") or {},
+        warnings=warnings, conflicts=result.get("conflicts") or [],
+        completeness=calc_completeness(fields))
+    db.add(prop); db.flush(); db.commit()
+    # Embedded photos from a saved .mhtml / capture (already on the user's disk)
+    seen_hashes = set()
+    for data in result.get("embedded_images") or []:
+        digest = __import__("hashlib").sha256(data).hexdigest()
+        if digest in seen_hashes:
+            continue  # same photo captured twice (bytes + saved page)
+        seen_hashes.add(digest)
+        try:
+            add_image_bytes(db, user, prop, data, source="upload")
+        except Exception:
+            warnings.append("One embedded photo from the saved page could not be read.")
+    # Download listing photos (public URLs found on the page) if enabled.
+    # Policy/robots/rate-limit/size/content-type all honoured; per-photo
+    # failures are reported, never silently swallowed.
+    if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") == "1" and result.get("images"):
+        added, failures = 0, []
+        for url in list(result["images"][:60]) + [u for u in (result.get("floor_plan_images") or []) if u not in result["images"]][:10]:
+            if cancel_check and cancel_check():
+                raise InterruptedError("Cancelled by user.")
+            try:
+                if extraction.policy_blocked(url):
+                    failures.append("a photo on a site whose terms do not allow automated reading")
+                    continue
+                current = extraction.validate_url(url)
+                if not extraction.robots_allowed(current):
+                    failures.append("a photo blocked by robots.txt")
+                    continue
+                extraction._rate_limit(extraction.urlparse(current).hostname or "")
+                data = None
+                for _hop in range(5):
+                    with extraction.http_client(
+                            timeout=15, follow_redirects=False,
+                            headers={"User-Agent": config.USER_AGENT}) as c:
+                        with c.stream("GET", current) as r:
+                            if r.status_code in (301, 302, 303, 307, 308) \
+                                    and r.headers.get("location"):
+                                nxt = extraction.urljoin(current, r.headers["location"])
+                                if extraction.policy_blocked(nxt):
+                                    raise extraction.BlockedError(
+                                        "Photo redirect to a policy-blocked site.")
+                                current = extraction.validate_url(nxt)
+                                continue
+                            if r.status_code != 200:
+                                raise ValueError(f"HTTP {r.status_code}")
+                            ctype = (r.headers.get("content-type") or "").lower()
+                            if ctype and not ctype.startswith("image/"):
+                                raise ValueError("not an image")
+                            data = extraction._read_capped(r, config.MAX_IMAGE_BYTES)
+                            break
+                if data is None:
+                    raise ValueError("too many redirects")
+                if __import__("hashlib").sha256(data).hexdigest() in seen_hashes:
+                    continue  # already saved from captured bytes
+                seen_hashes.add(__import__("hashlib").sha256(data).hexdigest())
+                add_image_bytes(db, user, prop, data, source="url", source_url=current,
+                                caption="Floor plan" if url in (result.get("floor_plan_images") or []) else ""); db.commit()
+                added += 1
+            except InterruptedError:
+                raise
+            except Exception as e:
+                failures.append(type(e).__name__)
+        if failures:
+            warnings.append(
+                f"{len(failures)} photo(s) could not be downloaded "
+                f"({', '.join(sorted(set(failures)))}); upload your own photos if needed.")
+    prop.warnings = warnings
+    # Final extraction metadata with the real photo count.
+    meta = dict(result.get("extraction") or {})
+    if not meta:
+        site, adapter, _ = extraction.site_for_url(prop.source_url or "")
+        meta = extraction.extraction_metadata(
+            site=site, adapter=result.get("adapter") or adapter, method=method,
+            fields=fields, conflicts=prop.conflicts)
+    photo_count = db.scalar(select(func.count(models.PropertyImage.id)).where(
+        models.PropertyImage.property_id == prop.id)) or 0
+    if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") != "1" and result.get("images"):
+        warnings.append("Photos were found but photo download is turned off on this "
+                        "server; upload your own photos.")
+        prop.warnings = warnings
+    meta.update({"method": method, "photos_count": int(photo_count),
+                 "missing": missing_fields(fields), "conflicts": prop.conflicts,
+                 "fields_count": extraction.extraction_metadata(fields=fields)["fields_count"]})
+    prop.extraction = meta
+    db.commit()
+    return prop
+
+
+def add_image_bytes(db, user, prop, data: bytes, source="upload", source_url=None,
+                    caption="", rights_status=None):
+    dest = org_dir(user.org_id) / "images" / prop.id
+    stem = secrets.token_hex(8)
+    result = process_image(data, dest, stem)
+    warnings = list(result["warnings"])
+    existing = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == prop.id)).all()
+    for ex in existing:
+        if ex.phash and phash_distance(ex.phash, result["phash"]) <= 5:
+            warnings.append("Looks like a duplicate of another photo in this property.")
+            break
+    wms = wm_settings(db, user.org_id)
+    rights = wm.normalize_rights(rights_status) if rights_status else "unknown"
+    im = models.PropertyImage(org_id=user.org_id, property_id=prop.id,
+        file_path=rel(result["optimized"]), original_path=rel(result["original"]),
+        thumb_path=rel(result["thumb"]), width=result["width"], height=result["height"],
+        bytes=result["bytes"], caption=caption, included=True,
+        is_main=(len(existing) == 0), sort_order=len(existing), warnings=warnings,
+        phash=result["phash"], source=source, source_url=source_url,
+        content_hash=wm.content_hash_of(data),
+        source_site=wm.source_site_of(source_url or getattr(prop, "source_url", None)),
+        rights_status=rights,
+        rights_confirmed_at=(wm.now() if rights in wm.ALLOWED_RIGHTS else None),
+        rights_confirmed_by=(user.id if rights in wm.ALLOWED_RIGHTS else None),
+        auto_clean=bool(wms.get("auto_clean", True)),
+        clean_status="none")
+    db.add(im); db.flush()
+    # Automatic watermark check/clean in the background (rights-gated inside
+    # the job: unknown rights -> detection + rights notice only).
+    if im.auto_clean:
+        wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
+    return im
+
+
+def _empty_extraction_err(method, source_url=""):
+    err(422, "No listing details could be found in that input.",
+        "empty_extraction",
+        "Paste the full listing text, upload the saved listing page, or enter details by hand.",
+        extraction=extraction.error_metadata(
+            source_url or "", method, status="failed", error_code="empty_extraction",
+            error_message="No listing details could be found in that input."))
+
+
+@app.post("/api/extract/url")
+def extract_url(body: ExtractUrlIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    try:
+        normalized = extraction.normalize_url_syntax(body.url)
+        if not extraction.policy_blocked(normalized):
+            extraction.validate_url(normalized)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url",
+            "Paste a public http/https listing link, or use Paste/Upload instead.",
+            extraction=extraction.error_metadata(
+                body.url, "url", status="invalid_url", error_code="invalid_url",
+                error_message=str(e)))
+    # Dedupe an identical in-flight job for this org.
+    for existing in db.scalars(select(models.Job).where(
+            models.Job.org_id == user.org_id, models.Job.kind == "extract",
+            models.Job.status.in_(("queued", "running")))).all():
+        if (existing.payload or {}).get("url") == normalized:
+            return {"job_id": existing.id}
+    job = models.Job(org_id=user.org_id, user_id=user.id, kind="extract",
+                     payload={"url": normalized}, message="Queued")
+    db.add(job); audit(db, user, "extract_url", normalized); db.commit()
+    return {"job_id": job.id}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    return job_json(org_get(db, models.Job, job_id, user, "Job"))
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    job = org_get(db, models.Job, job_id, user, "Job")
+    if job.status in ("queued", "running"):
+        job.cancel_requested = True
+        if job.status == "queued":
+            job.status = "cancelled"
+        db.commit()
+    return job_json(job)
+
+
+def _result_from_text(content, source_url, method="paste_text"):
+    from .parser import description_from_paste, title_from_paste
+    parsed = parse_text(content, "pasted_text", source_url or "")
+    fields = dict(parsed["fields"])
+    paste_title = title_from_paste(content)
+    if paste_title:
+        fields.setdefault("title", make_field(paste_title, "pasted_text", "", 0.6))
+    # A lone short headline with no parsed details is garbage, not a listing.
+    if not parsed["fields"] and not (paste_title and len(content.strip()) > 80):
+        return None
+    fields["description_original"] = make_field(content[:8000], "pasted_text", "", 0.9)
+    clean = description_from_paste(content)  # no prose -> generated from facts later, never the raw labelled text
+    if clean:
+        fields["description_clean"] = make_field(clean[:8000], "pasted_text", "", 0.8)
+    site, adapter, _ = extraction.site_for_url(source_url or "")
+    result = {"fields": fields, "features": parsed["features"],
+              "amenities": parsed.get("amenities") or [],
+              "nearby": parsed.get("nearby") or [],
+              "extra_specs": parsed.get("extra_specs") or [],
+              "warnings": parsed.get("warnings") or [], "conflicts": [],
+              "images": [], "previous_branding": detect_branding(content),
+              "completeness": calc_completeness(fields), "source_url": source_url,
+              "adapter": adapter}
+    result["extraction"] = extraction.extraction_metadata(
+        site=site, adapter=adapter, method=method, fields=fields, photos_count=0)
+    return result
+
+
+@app.post("/api/extract/paste")
+def extract_paste(body: PasteIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    if body.kind not in ("text", "html"):
+        err(400, "Paste kind must be 'text' or 'html'.", "bad_kind",
+            "Choose Paste text or Paste HTML and try again.")
+    if len(body.content) > 2_000_000:
+        err(413, "Pasted content is too large.", "too_large", "Paste just the listing text/page source.")
+    if not (body.content or "").strip():
+        _empty_extraction_err("paste_text" if body.kind == "text" else "paste_html",
+                              body.source_url or "")
+    try:
+        source_url = extraction.validate_source_url(body.source_url)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url", "Remove or correct the source link.",
+            extraction=extraction.error_metadata(
+                body.source_url or "", "paste_text", status="invalid_url",
+                error_code="invalid_url", error_message=str(e)))
+    method = "paste_html" if body.kind == "html" else "paste_text"
+    try:
+        if body.kind == "html":
+            result = extraction.extract_from_html(body.content, source_url or "",
+                                                 method="paste_html")
+            if result["extraction"]["fields_count"] == 0 and not result["images"]:
+                _empty_extraction_err(method, source_url or "")
+        else:
+            result = _result_from_text(body.content, source_url, method="paste_text")
+            if result is None:
+                _empty_extraction_err(method, source_url or "")
+    except extraction.BlockedError as e:
+        err(422, str(e), e.code, e.fix,
+            extraction=extraction.error_metadata(
+                source_url or "", method, status="access_restricted",
+                error_code=e.code, error_message=str(e)))
+    prop = save_extracted(db, user, result, source_url, method=method)
+    audit(db, user, "extract_paste", body.kind); db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"]}
+
+
+def _decode_upload(data: bytes) -> str:
+    head = data[:4096].decode("ascii", "ignore")
+    m = re.search(r"charset=[\"']?([\w-]+)", head, re.I)
+    for enc in ([m.group(1)] if m else []) + ["utf-8", "cp1256"]:
+        try:
+            return data.decode(enc)
+        except Exception:
+            continue
+    return data.decode("utf-8", "replace")
+
+
+def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
+    """Shared capture import (bookmarklet JSON / uploaded capture file).
+    Authenticated in-app only; no token ever lives on a third-party site."""
+    source_url_raw = data.get("source_url") or ""
+    try:
+        source_url = extraction.validate_source_url(source_url_raw)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url", "The captured page link is not a valid public link.",
+            extraction=extraction.error_metadata(
+                source_url_raw, method, status="invalid_url",
+                error_code="invalid_url", error_message=str(e)))
+    html = data.get("html") or ""
+    text = data.get("text") or ""
+    if len(html) > 2_000_000 or len(text) > 2_000_000:
+        err(413, "Captured content is too large.", "too_large",
+            "Capture just the listing page, or paste its text.")
+    image_urls, bad_images = [], 0
+    for u in (data.get("image_urls") or [])[:60]:
+        try:
+            image_urls.append(extraction.validate_source_url(u))
+        except Exception:
+            bad_images += 1
+    try:
+        if html.strip():
+            result = extraction.extract_from_html(html, source_url or "", method=method)
+        elif text.strip():
+            result = _result_from_text(text, source_url, method=method)
+            if result is None:
+                result = {"fields": {}, "features": [], "amenities": [], "nearby": [],
+                          "extra_specs": [], "warnings": [], "conflicts": [], "images": [],
+                          "previous_branding": detect_branding(text),
+                          "source_url": source_url}
+        else:
+            result = {"fields": {}, "features": [], "amenities": [], "nearby": [],
+                      "extra_specs": [], "warnings": [], "conflicts": [], "images": [],
+                      "previous_branding": {}, "source_url": source_url}
+    except extraction.BlockedError as e:
+        err(422, str(e), e.code, e.fix,
+            extraction=extraction.error_metadata(
+                source_url or "", method, status="access_restricted",
+                error_code=e.code, error_message=str(e)))
+    title = (data.get("title") or "").strip()
+    if title and "title" not in result["fields"]:
+        result["fields"]["title"] = make_field(title[:300], "bookmarklet_capture",
+                                               source_url or "", 0.7)
+    # Captured photo links go through the same variant dedupe as parsed
+    # pages, so size variants of one photo do not duplicate.
+    merged = [(u, 0) for u in result["images"]] + \
+             [(u, 0) for u in image_urls if u]
+    result["images"] = extraction._dedupe_image_variants(merged)
+    if bad_images:
+        result.setdefault("warnings", []).append(
+            f"{bad_images} captured photo link(s) were not valid and were skipped.")
+    # Photo bytes captured by the user's browser (one-click route).
+    embedded = []
+    embedded_total = 0
+    _b64_cap = (config.MAX_IMAGE_BYTES * 4 // 3) + 1024
+    for item in (data.get("image_data") or [])[:60]:
+        if embedded_total >= 60 * 1024 * 1024:
+            break  # aggregate cap: one capture cannot exhaust memory/disk
+        try:
+            raw = str(item)
+            if raw.startswith("data:"):
+                raw = raw.split(",", 1)[1] if "," in raw else ""
+            if len(raw) > _b64_cap:
+                continue  # reject before decoding an oversized payload
+            blob = __import__("base64").b64decode(raw, validate=False)
+        except Exception:
+            continue
+        if blob and len(blob) <= config.MAX_IMAGE_BYTES:
+            embedded.append(blob)
+            embedded_total += len(blob)
+    if embedded:
+        result["embedded_images"] = embedded
+    fields_count = extraction.extraction_metadata(fields=result["fields"])["fields_count"]
+    if fields_count == 0 and not result["images"] and not embedded:
+        _empty_extraction_err(method, source_url or "")
+    site, adapter, _ = extraction.site_for_url(source_url or "")
+    result["adapter"] = result.get("adapter") or adapter
+    result["extraction"] = extraction.extraction_metadata(
+        site=site, adapter=result["adapter"], method=method, fields=result["fields"],
+        photos_count=len(result["images"]), conflicts=result.get("conflicts") or [])
+    if data.get("captured_at"):
+        result["extraction"]["captured_at"] = str(data["captured_at"])[:64]
+    prop = save_extracted(db, user, result, source_url, method=method)
+    audit(db, user, "extract_capture", source_url or ""); db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"]}
+
+
+@app.post("/api/extract/capture")
+def extract_capture(body: CaptureIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    return _save_capture(db, user, body.model_dump(), method="bookmarklet_capture")
+
+def _is_image_upload(name: str, data: bytes) -> bool:
+    if name.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+        return True
+    return data[:8] == b"\x89PNG\r\n\x1a\n" or data[:3] == b"\xff\xd8\xff" \
+        or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+
+
+def _save_screenshot(db, user, data: bytes, ocr_text: str = "", source_url=None):
+    """Screenshot import: OCR text may come from the phone app's on-device
+    reader; otherwise the server OCRs the image. Facts are parsed from the
+    read text only, and every value is flagged for user checking."""
+    try:
+        result = extraction.extract_from_screenshot(data, ocr_text or None, source_url or "")
+    except extraction.FetchError as e:
+        err(422, str(e), e.code, e.fix,
+            extraction=extraction.error_metadata(
+                source_url or "", "screenshot_ocr", status=e.status,
+                error_code=e.code, error_message=str(e)))
+    prop = save_extracted(db, user, result, source_url, method="screenshot_ocr")
+    audit(db, user, "extract_screenshot", "device_ocr" if ocr_text else "server_ocr")
+    db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"]}
+
+
+@app.post("/api/extract/screenshot")
+async def extract_screenshot(file: UploadFile = File(...), ocr_text: str = Form(""),
+                             source_url: str = Form(""),
+                             db: Session = Depends(get_db), user=Depends(current_user)):
+    data = await _read_capped(file, config.MAX_IMAGE_BYTES)
+    if len(data) > config.MAX_IMAGE_BYTES:
+        err(413, "Screenshot is too large.", "too_large",
+            f"Upload a screenshot under {config.MAX_IMAGE_BYTES // (1024 * 1024)} MB.")
+    try:
+        source = extraction.validate_source_url(source_url)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url", "Remove or correct the source link.",
+            extraction=extraction.error_metadata(
+                source_url, "screenshot_ocr", status="invalid_url",
+                error_code="invalid_url", error_message=str(e)))
+    if len(ocr_text or "") > 200000:
+        err(413, "Screenshot text is too large.", "too_large", "Use a smaller screenshot.")
+    if not _is_image_upload((file.filename or "").lower(), data):
+        err(400, "That file is not a screenshot image.", "bad_image", "Upload a PNG or JPEG screenshot.")
+    return _save_screenshot(db, user, data, ocr_text, source)
+
+
+
+@app.post("/api/extract/upload-html")
+async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""),
+                         db: Session = Depends(get_db), user=Depends(current_user)):
+    data = await _read_capped(file, config.MAX_UPLOAD_BYTES)
+    if len(data) > config.MAX_UPLOAD_BYTES:
+        err(413, "File is too large.", "too_large",
+            f"Upload a saved listing page under {config.MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    name = (file.filename or "").lower()
+    try:
+        source = extraction.validate_source_url(source_url)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url", "Remove or correct the source link.",
+            extraction=extraction.error_metadata(
+                source_url, "upload_html", status="invalid_url",
+                error_code="invalid_url", error_message=str(e)))
+    # A screenshot dropped in the upload box is read by OCR, not rejected.
+    if _is_image_upload(name, data):
+        return _save_screenshot(db, user, data, "", source)
+    # Capture JSON file (bookmarklet download) via the same upload box.
+    if name.endswith(".json") or data.lstrip()[:1] == b"{":
+        try:
+            capture = json.loads(data.decode("utf-8", "replace"))
+        except Exception:
+            capture = None
+        if isinstance(capture, dict) and any(
+                k in capture for k in ("source_url", "html", "text", "image_urls", "title")):
+            if source and not capture.get("source_url"):
+                capture["source_url"] = source
+            return _save_capture(db, user, capture, method="bookmarklet_capture")
+        if name.endswith(".json"):
+            err(400, "That JSON file is not a listing capture.", "bad_file",
+                "Upload the capture file downloaded by the bookmarklet, or a saved listing page.")
+    embedded_images = []
+    try:
+        if name.endswith((".mhtml", ".mht")) or b"multipart/related" in data[:2048].lower():
+            parts = extraction.extract_from_mhtml_parts(data)
+            html_text, embedded_images = parts["html"], parts["embedded_images"]
+            if not source and parts.get("source_url"):
+                try:
+                    source = extraction.validate_source_url(parts["source_url"])
+                except extraction.SSRFError:
+                    source = None
+        elif name.endswith((".html", ".htm")) or b"<html" in data[:4096].lower() \
+                or b"<!doctype html" in data[:4096].lower():
+            html_text = _decode_upload(data)
+        else:
+            err(400, "Only .html, .mhtml or capture .json files are supported.", "bad_file",
+                "Save the listing page from your browser (Ctrl+S) and upload that file.")
+        result = extraction.extract_from_html(html_text, source or "", method="upload_html")
+    except extraction.BlockedError as e:
+        err(422, str(e), e.code, e.fix,
+            extraction=extraction.error_metadata(
+                source or "", "upload_html", status="access_restricted",
+                error_code=e.code, error_message=str(e)))
+    except ValueError as e:
+        err(400, str(e), "bad_file", "Save the page again or paste its text.")
+    if embedded_images:
+        result["embedded_images"] = embedded_images
+    if result["extraction"]["fields_count"] == 0 and not result["images"] \
+            and not embedded_images:
+        _empty_extraction_err("upload_html", source or "")
+    prop = save_extracted(db, user, result, source, method="upload_html")
+    audit(db, user, "extract_upload", name); db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"]}
+
+
+@app.post("/api/extract/manual")
+def extract_manual(body: ManualIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    unknown = [k for k in (body.fields or {}) if k not in KNOWN_FIELDS]
+    if unknown:
+        err(400, f"Unknown field(s): {', '.join(sorted(unknown))}.", "unknown_field",
+            "Use the standard field names (title, price_amount, bedrooms, kitchens, "
+            "lounges, drawing_rooms, servant_rooms, construction_status, …).")
+    fields = {}
+    for k, v in (body.fields or {}).items():
+        if v in (None, ""):
+            continue
+        if k in NUMERIC_FIELDS and isinstance(v, str):
+            try:
+                v = float(v.replace(",", ""))
+                v = int(v) if v == int(v) else v
+            except ValueError:
+                err(400, f"Field '{k}' must be a number.", "bad_field",
+                    "Enter numbers only for price, area and room counts.")
+        fields[k] = make_field(v, "manual", "", 1.0, verified=True)
+    if not fields:
+        _empty_extraction_err("manual")
+    features, amenities, nearby = split_features(
+        [f.get("value") if isinstance(f, dict) else f for f in body.features])
+    for name in body.amenities or []:
+        v = name.get("value") if isinstance(name, dict) else name
+        if v and v not in amenities:
+            amenities.append(v)
+    for name in body.nearby or []:
+        v = name.get("value") if isinstance(name, dict) else name
+        if v and v not in nearby:
+            nearby.append(v)
+    result = {"fields": fields, "features": features, "amenities": amenities,
+              "nearby": nearby, "extra_specs": body.extra_specs or [],
+              "warnings": [], "conflicts": [], "images": [],
+              "previous_branding": {}, "adapter": "manual",
+              "extraction": extraction.extraction_metadata(
+                  site="manual", adapter="manual", method="manual", fields=fields)}
+    prop = save_extracted(db, user, result, None, method="manual")
+    prop.status = "ready"; db.commit()
+    audit(db, user, "extract_manual", ""); db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"]}
+
+
+@app.get("/api/properties")
+def list_properties(limit: int = 200, offset: int = 0, db: Session = Depends(get_db), user=Depends(current_user)):
+    limit = max(1, min(limit, 500)); offset = max(0, offset)
+    rows = db.scalars(select(models.Property).where(models.Property.org_id == user.org_id)
+                      .order_by(models.Property.updated_at.desc()).limit(limit).offset(offset)).all()
+    by_prop = {}
+    if rows:
+        for im in db.scalars(select(models.PropertyImage).where(
+                models.PropertyImage.property_id.in_([r.id for r in rows]))
+                .order_by(models.PropertyImage.sort_order)).all():
+            by_prop.setdefault(im.property_id, []).append(im)
+    return [property_json(db, p, by_prop.get(p.id, [])) for p in rows]
+
+@app.get("/api/properties/{property_id}")
+def get_property(property_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    return property_json(db, org_get(db, models.Property, property_id, user, "Property"))
+
+@app.patch("/api/properties/{property_id}")
+def patch_property(property_id: str, body: PropertyPatchIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.Property, property_id, user, "Property")
+    unknown = [k for k in (body.fields or {})
+               if k not in KNOWN_FIELDS and k not in (p.fields or {})]
+    if unknown:
+        err(400, f"Unknown field(s): {', '.join(sorted(unknown))}.", "unknown_field",
+            "Use the standard field names (title, price_amount, bedrooms, kitchens, "
+            "lounges, drawing_rooms, servant_rooms, construction_status, …).")
+    fields = dict(p.fields or {})
+    for k, v in (body.fields or {}).items():
+        _val = v.get("value") if isinstance(v, dict) else v
+        if k in NUMERIC_FIELDS and _val not in (None, ""):
+            _val = _coerce_numeric(k, _val)
+            v = {**v, "value": _val} if isinstance(v, dict) else _val
+        if isinstance(v, dict):
+            old = fields.get(k, {})
+            fields[k] = {**old, **v}
+            if "value" in v and v.get("verified_by_user") is None:
+                fields[k]["verified_by_user"] = True
+        else:
+            fields[k] = make_field(v, "manual", "", 1.0, verified=True)
+    p.fields = fields
+    if body.features is not None:
+        p.features = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f for f in body.features]
+    if body.amenities is not None:
+        p.amenities = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f for f in body.amenities]
+    if body.nearby is not None:
+        p.nearby = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f for f in body.nearby]
+    if body.extra_specs is not None:
+        p.extra_specs = body.extra_specs
+    if body.status: p.status = body.status
+    p.completeness = calc_completeness(fields)
+    _clear_rendered(db, [b.id for b in db.scalars(select(models.Brochure).where(
+        models.Brochure.property_id == p.id)).all()])
+    db.commit(); return property_json(db, p)
+
+@app.delete("/api/properties/{property_id}")
+def delete_property(property_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.Property, property_id, user, "Property")
+    _bids = [b.id for b in db.scalars(select(models.Brochure).where(
+        models.Brochure.property_id == p.id)).all()]
+    db.delete(p); audit(db, user, "property_delete", property_id); db.commit()
+    shutil.rmtree(org_dir(user.org_id) / "images" / p.id, ignore_errors=True)
+    for _bid in _bids:
+        shutil.rmtree(org_dir(user.org_id) / "brochures" / _bid, ignore_errors=True)
+    return {"message": "Property deleted."}
+
+@app.post("/api/properties/{property_id}/attest")
+def attest(property_id: str, body: AttestIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.Property, property_id, user, "Property")
+    if not body.authorized:
+        err(400, "Authorization confirmation is required.", "attestation_required",
+            "Confirm you are authorized to use this listing content and photos, or use your own content.")
+    audit(db, user, "attestation", f"property={p.id} source={p.source_url or 'manual/paste'}")
+    db.commit()
+    # The attestation is the user's reuse-rights confirmation for this
+    # property's photos: record it per image and start any pending cleans.
+    wms = wm_settings(db, user.org_id)
+    for im in db.scalars(select(models.PropertyImage).where(
+            models.PropertyImage.property_id == p.id)).all():
+        if im.rights_confirmed_at is None:
+            im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+        if im.auto_clean and im.clean_status in ("none", "flagged", "failed"):
+            wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
+    db.commit()
+    return {"message": "Authorization recorded."}
+
+# ---------- images ----------
+@app.post("/api/properties/{property_id}/images")
+async def upload_images(property_id: str, files: list[UploadFile] = File(...),
+                        rights_status: str = Form(""),
+                        db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.Property, property_id, user, "Property")
+    out, errors = [], []
+    for f in files[:30]:
+        try:
+            data = await _read_capped(f, config.MAX_IMAGE_BYTES)
+        except ApiError as e:
+            errors.append({"file": f.filename, "error": e.detail})
+            continue
+        try:
+            im = add_image_bytes(db, user, p, data, source="upload",
+                                 rights_status=rights_status or None)
+            out.append(image_json(im))
+        except ValueError as e:
+            errors.append({"file": f.filename, "error": str(e)})
+    if out:
+        _invalidate_rendered(db, property_id=p.id)
+    db.commit()
+    if not out and errors:
+        err(400, errors[0]["error"], "bad_image", "Upload JPEG, PNG or WebP photos under the size limit.")
+    return {"images": out, "errors": errors}
+
+@app.get("/api/properties/{property_id}/images")
+def list_images(property_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.Property, property_id, user, "Property")
+    rows = db.scalars(select(models.PropertyImage).where(models.PropertyImage.property_id == p.id)
+                      .order_by(models.PropertyImage.sort_order)).all()
+    return [image_json(i) for i in rows]
+
+@app.patch("/api/images/{image_id}")
+def patch_image(image_id: str, body: ImagePatchIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    if body.caption is not None: im.caption = body.caption
+    if body.included is not None: im.included = body.included
+    if body.sort_order is not None: im.sort_order = body.sort_order
+    if body.is_main:
+        for other in db.scalars(select(models.PropertyImage).where(
+                models.PropertyImage.property_id == im.property_id)).all():
+            other.is_main = (other.id == im.id)
+    elif body.is_main is False:
+        im.is_main = False
+    rights_granted = False
+    rights_revoked = False
+    if body.rights_status is not None:
+        new_rights = wm.normalize_rights(body.rights_status)
+        if body.rights_status.strip().lower() not in (
+                "own", "partner", "permission", "licensed", "unknown",
+                "owned", "authorized_feed", "partner_permission", "permitted"):
+            err(400, "Rights status must be own, partner, permission, licensed or unknown.",
+                "bad_rights", "Choose the basis on which you may reuse this photo.")
+        im.rights_status = new_rights
+        if new_rights in wm.ALLOWED_RIGHTS:
+            im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+            rights_granted = True
+            audit(db, user, "image_rights", f"image={im.id} rights={new_rights}")
+        else:
+            # Revocation: "unknown" clears any earlier confirmation, and
+            # a cleaned copy in use goes back to flagged so brochures
+            # render the original until rights are confirmed again.
+            rights_revoked = True
+            im.rights_confirmed_at = None; im.rights_confirmed_by = None
+            if im.clean_status == "cleaned":
+                im.clean_status = "flagged"
+                im.clean_error_code = "rights_needed"
+                im.clean_error = wm.RIGHTS_NOTICE
+            audit(db, user, "image_rights_revoke", f"image={im.id}")
+    if body.confirm_rights and not rights_revoked:
+        # Explicit reuse-rights confirmation (recorded with timestamp).
+        im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+        rights_granted = True
+        audit(db, user, "image_rights_confirm", f"image={im.id}")
+    if body.auto_clean is not None:
+        im.auto_clean = bool(body.auto_clean)
+    if body.enhanced is not None:
+        im.enhance_override = bool(body.enhanced)
+        audit(db, user, "image_enhance_toggle",
+              f"image={im.id} enhanced={body.enhanced}")
+    teach_own = False
+    if body.wm_class is not None:
+        verdict = body.wm_class.strip().lower()
+        if verdict not in ("platform", "own_branding", "uncertain", "none"):
+            err(400, "Classification must be platform, own_branding, "
+                     "uncertain or none.", "bad_wm_class",
+                "Choose whose mark this is: a watermark to remove, your "
+                "own branding to keep, or not sure.")
+        im.wm_class = verdict
+        im.wm_user_set = True
+        im.wm_checked_at = wm.now()
+        if verdict == "own_branding":
+            im.wm_status = "clean"
+            im.wm_confidence = max(float(im.wm_confidence or 0.0), 0.9)
+            im.clean_status = "none"; im.clean_method = "none"
+            im.clean_error = wm.OWN_BRANDING_MSG
+            im.clean_error_code = "own_branding"
+            teach_own = True
+        elif verdict == "platform":
+            im.wm_status = "watermarked"
+            im.wm_confidence = max(float(im.wm_confidence or 0.0), 0.9)
+            if im.clean_status in ("none", "kept_original"):
+                im.clean_status = "flagged"
+                im.clean_error_code = "manual_review"
+                im.clean_error = wm.MANUAL_REVIEW_MSG
+        elif verdict == "uncertain":
+            im.wm_status = "manual_review"
+        else:  # none
+            im.wm_status = "clean"
+            im.clean_error = ""; im.clean_error_code = "none_found"
+            if im.clean_status == "flagged":
+                im.clean_status = "none"
+        audit(db, user, "image_wm_class", f"image={im.id} class={verdict}")
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.commit()
+    if teach_own:
+        # Keep-teach: learn this mark as the org's own branding so
+        # future photos with it are kept automatically (best-effort;
+        # the per-image verdict above is already persisted).
+        try:
+            from .watermark import logo_template as lt
+            path = abs_path(im.file_path, user.org_id)
+            if path.exists() and wm.engine_available():
+                template, _info = lt.extract_logo_from_photo(str(path))
+                wm.store_taught_mark(db, user, template, "own_mark",
+                                     "own", source="keep_teach")
+                audit(db, user, "taught_mark_add",
+                      f"kind=own source=keep_teach image={im.id}")
+                db.commit()
+        except Exception:
+            pass
+    if body.enhanced is not None:
+        try:
+            wm.refresh_enhanced(db, im, force=True)
+            db.refresh(im)
+        except Exception:
+            pass
+    if body.wm_class is not None and body.wm_class.strip().lower() == "platform" \
+            and im.auto_clean and wm.rights_allow_clean(im):
+        wms = wm_settings(db, user.org_id)
+        wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
+        db.refresh(im)
+    if rights_granted and im.auto_clean and im.clean_status in ("none", "flagged", "failed"):
+        wms = wm_settings(db, user.org_id)
+        wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
+        db.refresh(im)
+    return image_json(im)
+
+# ---------- watermark auto-clean ----------
+def clean_status_json(im):
+    return {"image_id": im.id, "status": im.clean_status or "none",
+            "progress": float(im.clean_progress or 0.0),
+            "confidence": float(im.clean_confidence or 0.0),
+            "method": im.clean_method or "",
+            "coverage": float(im.clean_coverage or 0.0),
+            "regions": im.clean_regions or [],
+            "cached": bool(im.clean_cached),
+            "logo_found": any((r or {}).get("type") == "exact_logo"
+                              for r in (im.clean_regions or [])),
+            "rights_status": wm.normalize_rights(im.rights_status),
+            "rights_confirmed": im.rights_confirmed_at is not None,
+            "rights_notice": (wm.RIGHTS_NOTICE if (
+                im.clean_status == "flagged" and not wm.rights_allow_clean(im)) else ""),
+            "rights_notice_ur": (wm.RIGHTS_NOTICE_UR if (
+                im.clean_status == "flagged" and not wm.rights_allow_clean(im)) else ""),
+            "error": im.clean_error or "",
+            "verified_clean": ((getattr(im, "wm_evidence", None) or {})
+                               .get("clean_gate") or {}).get("verified_clean"),
+            "damage_gate_pass": ((getattr(im, "wm_evidence", None) or {})
+                                 .get("clean_gate") or {}).get("damage_gate_pass"),
+            "error_code": getattr(im, "clean_error_code", "") or "",
+            "engine_available": wm.engine_available(),
+            "cleaned_url": f"/api/images/{im.id}/cleaned-file" if im.cleaned_path else None,
+            "original_url": f"/api/images/{im.id}/original-file",
+            # Track E/F checker contract
+            "wm_status": _wm_status_out(im),
+            "wm_class": _wm_class_out(im),
+            "wm_confidence": float(getattr(im, "wm_confidence", 0.0) or 0.0),
+            "wm_evidence": getattr(im, "wm_evidence", None) or {},
+            "wm_user_set": bool(getattr(im, "wm_user_set", False)),
+            "replacement": _replacement_out(im),
+            "replacement_status": getattr(im, "replacement_status", "") or "",
+            "replacement_confidence": float(
+                getattr(im, "replacement_confidence", 0.0) or 0.0),
+            "replacement_source": getattr(im, "replacement_source", "") or "",
+            "replacement_needed": wm.replacement_needed(im),
+            "replacement_url": (f"/api/images/{im.id}/replacement-file"
+                                if getattr(im, "replacement_path", None) else None),
+            "enhanced": _enhanced_out(im),
+            "enhance_applied": getattr(im, "enhance_applied", None) or [],
+            "enhanced_url": (f"/api/images/{im.id}/enhanced-file"
+                             if _enhanced_out(im) else None),
+            "image": image_json(im)}
+
+@app.post("/api/images/{image_id}/clean", status_code=202)
+def clean_image(image_id: str, body: CleanIn | None = None,
+                db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    body = body or CleanIn()
+    if body.confirm_rights:
+        im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+        audit(db, user, "image_rights_confirm", f"image={im.id} via=clean")
+        db.commit()
+    prefer = body.prefer if body.prefer in ("auto", "fast", "ai") else "auto"
+    job = wm.enqueue_clean(db, user, im, prefer=prefer, force=True)
+    db.refresh(im)
+    out = clean_status_json(im)
+    out["job_id"] = job.id if job else None
+    if not wm.rights_allow_clean(im):
+        out["rights_notice"] = wm.RIGHTS_NOTICE
+        out["message"] = ("Checking the photo for a logo/watermark. Cleaning "
+                          "needs confirmed reuse rights (own / partner / "
+                          "permission / licensed).")
+    return out
+
+@app.post("/api/images/{image_id}/keep-original")
+def keep_original(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    im.clean_status = "kept_original"; im.clean_progress = 1.0
+    im.clean_error = ""; im.clean_error_code = ""
+    im.clean_updated_at = wm.now()
+    audit(db, user, "image_keep_original", f"image={im.id}")
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.commit()
+    try: wm.refresh_enhanced(db, im)
+    except Exception: pass
+    return clean_status_json(im)
+
+@app.post("/api/images/{image_id}/use-cleaned")
+def use_cleaned(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    if not wm.rights_allow_clean(im):
+        err(409, wm.RIGHTS_NOTICE, "rights_needed",
+            "Confirm you may reuse this photo (own / partner / permission "
+            "/ licensed), then choose the cleaned copy.")
+    if not im.cleaned_path or not abs_path(im.cleaned_path, user.org_id).exists():
+        err(409, "There is no cleaned copy to use yet.", "no_cleaned_copy",
+            "Run Clean first (with reuse rights confirmed), then choose the cleaned copy.")
+    im.clean_status = "cleaned"; im.clean_progress = 1.0
+    im.clean_error = ""; im.clean_error_code = ""
+    im.clean_updated_at = wm.now()
+    audit(db, user, "image_use_cleaned", f"image={im.id}")
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.commit()
+    try: wm.refresh_enhanced(db, im)
+    except Exception: pass
+    return clean_status_json(im)
+
+@app.get("/api/images/{image_id}/clean-status")
+def clean_status(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    return clean_status_json(org_get(db, models.PropertyImage, image_id, user, "Image"))
+
+@app.get("/api/watermark/ai-status")
+def watermark_ai_status(db: Session = Depends(get_db), user=Depends(current_user)):
+    return wm.ai_status(db, user.org_id)
+
+@app.post("/api/watermark/ai-setup", status_code=202)
+def watermark_ai_setup(db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    job = wm.enqueue_ai_setup(db, user)
+    audit(db, user, "watermark_ai_setup", "one-time LaMa model download")
+    db.commit()
+    out = wm.ai_status(db, user.org_id)
+    out["job_id"] = job.id if job else out.get("setup_job_id")
+    out["message"] = ("AI model download started (one-time, about 225 MB). "
+                      "Fast cleaning keeps working meanwhile.")
+    return out
+
+# ---------- "remove my old logo" template (Track C) ----------
+class OldLogoToggleIn(BaseModel):
+    enabled: bool
+
+@app.get("/api/watermark/old-logo")
+def old_logo_get(db: Session = Depends(get_db), user=Depends(current_user)):
+    return wm.old_logo_status(db, user.org_id)
+
+@app.post("/api/watermark/old-logo")
+async def old_logo_upload(file: UploadFile = File(...),
+                          db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    data = await _read_capped(file, 5 * 1024 * 1024)
+    if not wm.engine_available():
+        err(503, "Photo-cleaning packages are missing on the server, so the "
+                 "logo cannot be read yet.", "engine_missing",
+            "Restart the app with start-windows.bat so the packages install, "
+            "then upload the logo again.")
+    try:
+        from .watermark import logo_template as lt
+        template = lt.load_logo(data)
+    except Exception as e:
+        err(400, "That logo image could not be read. Upload a clear PNG or "
+                 "JPG of your old company logo.", "bad_image",
+            "Upload the logo itself (transparent PNG works best), or use "
+            "'Take logo from a photo' with a photo where the logo is clear.")
+    out = wm.store_old_logo(db, user, template, source="upload")
+    audit(db, user, "old_logo_upload", f"hash={out['logo_hash'][:12]}")
+    db.commit()
+    out["message"] = ("Old company logo saved. New photos will be checked "
+                      "for this exact logo automatically. For photos "
+                      "already added, press Clean again on each photo.")
+    out["message_ur"] = ("پرانی کمپنی کا لوگو محفوظ ہو گیا۔ نئی تصاویر میں یہی لوگو "
+                         "خود بخود تلاش کیا جائے گا۔ پہلے سے شامل تصاویر کے لیے ہر "
+                         "تصویر پر دوبارہ صفائی دبائیں۔")
+    return out
+
+@app.put("/api/watermark/old-logo")
+def old_logo_toggle(body: OldLogoToggleIn, db: Session = Depends(get_db),
+                    user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    if body.enabled and not wm.old_logo_status(db, user.org_id)["has_logo"]:
+        err(409, "No old logo is saved yet.", "no_old_logo",
+            "Upload your old company logo first, then turn it on.")
+    out = wm.set_old_logo_enabled(db, user, body.enabled)
+    audit(db, user, "old_logo_toggle", f"enabled={body.enabled}")
+    db.commit()
+    return out
+
+@app.delete("/api/watermark/old-logo")
+def old_logo_delete(db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    out = wm.delete_old_logo(db, user)
+    audit(db, user, "old_logo_delete", "")
+    db.commit()
+    return out
+
+@app.get("/api/watermark/old-logo/file")
+def old_logo_file(db: Session = Depends(get_db), user=Depends(current_user)):
+    cfg = wm.old_logo_settings(db, user.org_id)
+    if not cfg.get("logo_path"):
+        err(404, "No old logo uploaded.", "not_found", "Upload a logo first.")
+    path = abs_path(cfg["logo_path"], user.org_id)
+    if not path.exists():
+        err(404, "Logo file is missing.", "not_found", "Upload the logo again.")
+    return FileResponse(path, media_type="image/png")
+
+@app.post("/api/watermark/old-logo/extract")
+async def old_logo_extract(file: UploadFile | None = File(None),
+                           image_id: str | None = Form(None),
+                           db: Session = Depends(get_db), user=Depends(current_user)):
+    """Take the old logo from one sample photo (uploaded, or an existing
+    property photo by image_id), save it as the template, and enable it."""
+    require_role(user, "owner", "admin")
+    if not wm.engine_available():
+        err(503, "Photo-cleaning packages are missing on the server, so the "
+                 "logo cannot be taken from a photo yet.", "engine_missing",
+            "Restart the app with start-windows.bat so the packages install, "
+            "then try again.")
+    from .watermark import logo_template as lt
+    if file is not None:
+        data = await _read_capped(file, config.MAX_IMAGE_BYTES)
+        try:
+            template, info = lt.extract_logo_from_photo(data)
+        except Exception as e:
+            err(422, "No clear logo was found in that photo.", "logo_not_found",
+                "Upload a photo where the old logo is big and clear, or "
+                "upload the logo image itself instead.")
+    elif image_id:
+        im = org_get(db, models.PropertyImage, image_id, user, "Image")
+        path = abs_path(im.file_path, user.org_id)
+        if not path.exists():
+            err(404, "That photo file is missing on the server.", "not_found",
+                "Re-upload the photo, then try again.")
+        try:
+            template, info = lt.extract_logo_from_photo(str(path))
+        except Exception as e:
+            err(422, "No clear logo was found in that photo.", "logo_not_found",
+                "Choose a photo where the old logo is big and clear, or "
+                "upload the logo image itself instead.")
+    else:
+        err(400, "Send a photo file or an image_id.", "validation",
+            "Choose a sample photo with the old logo on it.")
+    out = wm.store_old_logo(db, user, template, source="extract")
+    audit(db, user, "old_logo_extract", f"box={info.get('box')}")
+    db.commit()
+    out["extracted"] = info
+    out["message"] = ("Logo taken from your photo and saved. Check the "
+                      "preview: if it does not look like your old logo, "
+                      "upload the logo image itself instead. New photos "
+                      "will be checked for this logo automatically.")
+    out["message_ur"] = ("آپ کی تصویر سے لوگو لے کر محفوظ کر دیا گیا۔ پیش منظر جانچ "
+                         "لیں: اگر یہ آپ کے پرانے لوگو جیسا نہ لگے تو لوگو کی تصویر "
+                         "خود اپ لوڈ کریں۔ نئی تصاویر میں یہ لوگو خود بخود تلاش کیا جائے گا۔")
+    return out
+
+# ---------- Track E: checker, replacement, enhancement, taught marks ----------
+@app.get("/api/properties/{property_id}/watermark-checker")
+def watermark_checker(property_id: str, db: Session = Depends(get_db),
+                      user=Depends(current_user)):
+    p = org_get(db, models.Property, property_id, user, "Property")
+    rows = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == p.id)
+        .order_by(models.PropertyImage.sort_order)).all()
+    return {"property_id": p.id, "counts": wm.checker_counts(rows),
+            "images": [image_json(i) for i in rows]}
+
+
+@app.get("/api/watermark/summary")
+def watermark_summary(db: Session = Depends(get_db), user=Depends(current_user)):
+    rows = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.org_id == user.org_id)).all()
+    return {"counts": wm.checker_counts(rows),
+            "enhance": wm.enhance_settings(db, user.org_id)}
+
+
+@app.post("/api/images/{image_id}/replace-original")
+async def replace_original(image_id: str, request: Request,
+                           db: Session = Depends(get_db),
+                           user=Depends(current_user)):
+    """Replace a watermarked photo with its clean original.
+
+    Accepts a candidate file upload (multipart ``file``) or an
+    existing photo (``candidate_id`` / ``candidate_image_id``, form
+    or JSON). The candidate is verified (perceptual hash +
+    structural check + same shape) before anything changes; a
+    candidate below the match threshold is refused with 422
+    ``low_match`` and the photo stays untouched. The rights gate
+    applies exactly as for cleaning.
+    """
+    file = None
+    candidate_image_id = None
+    confirm_rights = False
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict):
+            candidate_image_id = payload.get("candidate_id") or \
+                payload.get("candidate_image_id")
+            confirm_rights = bool(payload.get("confirm_rights"))
+    else:
+        form = await request.form()
+        file = form.get("file")
+        if not hasattr(file, "read"):
+            file = None
+        candidate_image_id = form.get("candidate_id") or \
+            form.get("candidate_image_id")
+        confirm_rights = str(form.get("confirm_rights") or "").lower() \
+            in ("1", "true", "yes", "on")
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    if confirm_rights:
+        im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+        audit(db, user, "image_rights_confirm",
+              f"image={im.id} via=replace-original")
+        db.commit()
+    if not wm.rights_allow_clean(im):
+        err(409, wm.RIGHTS_NOTICE, "rights_needed",
+            "Confirm you may reuse this photo (own / partner / permission "
+            "/ licensed), then replace it with the original.")
+    if not wm.engine_available():
+        err(503, "Photo packages are missing on the server, so the "
+                 "replacement cannot be checked yet.", "engine_missing",
+            "Restart the app with start-windows.bat so the packages "
+            "install, then try again.")
+    import cv2 as _cv2
+    import numpy as _np
+    if file is not None:
+        data = await _read_capped(file, config.MAX_IMAGE_BYTES)
+        candidate = _cv2.imdecode(_np.frombuffer(data, dtype=_np.uint8),
+                                  _cv2.IMREAD_COLOR)
+        if candidate is None:
+            err(400, "That file is not a readable photo.", "bad_image",
+                "Upload the original photo (JPEG, PNG or WebP).")
+        name = (file.filename or "").lower()
+        ext = ".png" if name.endswith(".png") else \
+            ".webp" if name.endswith(".webp") else ".jpg"
+        source = "upload"
+        candidate_bytes = data
+    elif candidate_image_id:
+        cand = org_get(db, models.PropertyImage, candidate_image_id, user,
+                       "Image")
+        cpath = abs_path(cand.original_path or cand.file_path, user.org_id)
+        if not cpath.exists():
+            err(404, "That photo file is missing on the server.",
+                "not_found", "Re-upload the original photo.")
+        candidate_bytes = cpath.read_bytes()
+        candidate = _cv2.imread(str(cpath), _cv2.IMREAD_COLOR)
+        if candidate is None:
+            err(400, "That photo could not be read.", "bad_image",
+                "Re-upload the original photo.")
+        ext = cpath.suffix.lower() or ".jpg"
+        source = f"image:{cand.id}"
+    elif (im.replacement_status == "offered"
+          and (im.replacement_source or "").startswith("image:")):
+        cand_id = im.replacement_source.split(":", 1)[1]
+        cand = org_get(db, models.PropertyImage, cand_id, user, "Image")
+        cpath = abs_path(cand.original_path or cand.file_path, user.org_id)
+        if not cpath.exists():
+            err(404, "That photo file is missing on the server.",
+                "not_found", "Re-upload the original photo.")
+        candidate_bytes = cpath.read_bytes()
+        candidate = _cv2.imread(str(cpath), _cv2.IMREAD_COLOR)
+        ext = cpath.suffix.lower() or ".jpg"
+        source = f"image:{cand.id}"
+    else:
+        err(400, "Send the original photo file, or choose one of your "
+                 "photos as the original.", "validation",
+            "Upload the clean original of this exact photo.")
+    match = wm.accept_replacement(db, im, candidate, candidate_bytes,
+                                  source, ext)
+    db.refresh(im)
+    if not match["offer"]:
+        if match["reason"] in ("candidate_watermarked",
+                               "candidate_manual_review",
+                               "candidate_unreadable"):
+            err(422, "That photo itself appears to carry a logo/watermark "
+                     "(or could not be verified clean), so it was not used "
+                     "as the clean original.",
+                "candidate_not_clean",
+                "Upload the truly clean original of this exact photo.")
+        # Contract (Track F): below-threshold candidates return 422
+        # with code low_match; the message still distinguishes a
+        # wrong-shape original from a different photo.
+        if match["reason"] == "aspect_mismatch":
+            err(422, wm.REPLACEMENT_ASPECT_MSG, "low_match",
+                wm.REPLACEMENT_ASPECT_MSG_UR)
+        err(422, wm.REPLACEMENT_NO_MATCH_MSG, "low_match",
+            wm.REPLACEMENT_NO_MATCH_MSG_UR)
+    audit(db, user, "image_replace_original",
+          f"image={im.id} source={source} conf={match['confidence']}")
+    db.commit()
+    out = clean_status_json(im)
+    out["message"] = wm.REPLACEMENT_DONE_MSG
+    out["message_ur"] = wm.REPLACEMENT_DONE_MSG_UR
+    out["match"] = {k: match.get(k) for k in
+                    ("confidence", "phash_dist", "dhash_dist", "ssim",
+                     "aspect_ok", "reason")}
+    return out
+
+
+@app.post("/api/images/{image_id}/replace-original/reject")
+def replace_original_reject(image_id: str, db: Session = Depends(get_db),
+                            user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    im.replacement_status = "rejected"
+    im.replacement_checked_at = wm.now()
+    audit(db, user, "image_replace_reject", f"image={im.id}")
+    db.commit()
+    return clean_status_json(im)
+
+
+class EnhanceIn(BaseModel):
+    enabled: bool
+    options: dict | None = None
+    property_id: str | None = None
+
+
+@app.get("/api/watermark/enhance")
+def enhance_get(db: Session = Depends(get_db), user=Depends(current_user)):
+    return wm.enhance_settings(db, user.org_id)
+
+
+@app.put("/api/watermark/enhance")
+def enhance_put(body: EnhanceIn, db: Session = Depends(get_db),
+                user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    out = wm.save_enhance_settings(db, user, body.enabled, body.options)
+    audit(db, user, "watermark_enhance_toggle",
+          f"enabled={body.enabled} property={body.property_id or ''}")
+    jobs = 0
+    if body.property_id:
+        p = org_get(db, models.Property, body.property_id, user, "Property")
+        rows = db.scalars(select(models.PropertyImage).where(
+            models.PropertyImage.property_id == p.id)).all()
+        wms = wm_settings(db, user.org_id)
+        for im in rows:
+            if wm.enqueue_clean(db, user, im,
+                                prefer=wms.get("prefer") or "auto"):
+                jobs += 1
+    _invalidate_rendered(db, property_id=body.property_id,
+                         org_id=None if body.property_id else user.org_id)
+    db.commit()
+    out = dict(out)
+    out["jobs_queued"] = jobs
+    out["message"] = ("Photo improvement is on. Brochure copies will be "
+                      "gently improved (light, sharpness); originals are "
+                      "never changed." if body.enabled else
+                      "Photo improvement is off. Brochures use the photos "
+                      "as they are.")
+    out["message_ur"] = ("تصویر بہتری آن ہے۔ بروشر کی نقلیں نرمی سے بہتر ہوں گی "
+                         "(روشنی، صفائی)؛ اصل تصاویر نہیں بدلیں گی۔"
+                         if body.enabled else
+                         "تصویر بہتری آف ہے۔ بروشر تصاویر کو ویسا ہی استعمال "
+                         "کرے گا جیسی وہ ہیں۔")
+    return out
+
+
+class BrochureEnhanceIn(BaseModel):
+    enabled: bool | None = None  # None = follow the organization setting
+
+
+@app.put("/api/brochures/{brochure_id}/enhance")
+def brochure_enhance_put(brochure_id: str, body: BrochureEnhanceIn,
+                         db: Session = Depends(get_db),
+                         user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    st = dict(b.settings or {})
+    if body.enabled is None:
+        st.pop("enhance", None)
+    else:
+        st["enhance"] = bool(body.enabled)
+    b.settings = st
+    audit(db, user, "brochure_enhance_toggle",
+          f"brochure={b.id} enabled={body.enabled}")
+    b.rendered = {}
+    db.commit()
+    return {"brochure_id": b.id, "enhance": st.get("enhance"),
+            "org_enhance": wm.enhance_settings(db, user.org_id)["enabled"]}
+
+
+@app.get("/api/watermark/taught-marks")
+def taught_marks_get(db: Session = Depends(get_db), user=Depends(current_user)):
+    marks = wm.taught_marks(db, user.org_id)
+    out = [{k: m.get(k) for k in
+            ("id", "name", "kind", "source", "logo_hash", "width",
+             "height", "created_at")} for m in marks]
+    return {"marks": out,
+            "remove_templates": [m for m in out if m["kind"] == "platform"],
+            "own_marks": [m for m in out if m["kind"] == "own"]}
+
+
+@app.post("/api/watermark/taught-marks")
+async def taught_mark_add(file: UploadFile = File(...),
+                          name: str = Form("mark"),
+                          kind: str = Form("own"),
+                          db: Session = Depends(get_db),
+                          user=Depends(current_user)):
+    """Teach a mark: kind=own ("this is mine — keep it") or
+    kind=platform ("this is a watermark — remove it")."""
+    require_role(user, "owner", "admin")
+    if kind not in ("own", "platform"):
+        err(400, "Choose whether this mark is yours or a watermark.",
+            "validation", "kind must be 'own' or 'platform'.")
+    data = await _read_capped(file, 5 * 1024 * 1024)
+    if not wm.engine_available():
+        err(503, "Photo packages are missing on the server, so the mark "
+                 "cannot be read yet.", "engine_missing",
+            "Restart the app with start-windows.bat so the packages "
+            "install, then try again.")
+    try:
+        from .watermark import logo_template as lt
+        template = lt.load_logo(data)
+    except Exception:
+        err(400, "That logo image could not be read.", "bad_image",
+            "Upload a clear PNG or JPG of the logo/mark itself.")
+    mark = wm.store_taught_mark(db, user, template, name, kind)
+    audit(db, user, "taught_mark_add",
+          f"kind={kind} name={mark['name']} hash={mark['logo_hash'][:12]}")
+    db.commit()
+    return {"mark": {k: mark.get(k) for k in
+                     ("id", "name", "kind", "logo_hash", "width", "height")},
+            "message": ("Mark saved. Photos will be checked for it "
+                        "automatically." if kind == "platform" else
+                        "Your mark is saved. Photos with this mark will be "
+                        "kept as your own branding."),
+            "message_ur": ("نشان محفوظ ہو گیا۔ تصاویر میں یہ خود بخود تلاش "
+                           "کیا جائے گا۔" if kind == "platform" else
+                           "آپ کا نشان محفوظ ہو گیا۔ اس نشان والی تصاویر آپ "
+                           "کی اپنی برانڈنگ سمجھ کر رکھی جائیں گی۔")}
+
+
+@app.delete("/api/watermark/taught-marks/{mark_id}")
+def taught_mark_delete(mark_id: str, db: Session = Depends(get_db),
+                       user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    if not wm.delete_taught_mark(db, user, mark_id):
+        err(404, "That mark was not found.", "not_found", "")
+    audit(db, user, "taught_mark_delete", f"id={mark_id}")
+    db.commit()
+    return {"message": "Mark removed."}
+
+
+@app.post("/api/images/reorder")
+def reorder_images(body: ReorderIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    p = org_get(db, models.Property, body.property_id, user, "Property")
+    for idx, iid in enumerate(body.ordered_ids):
+        im = db.get(models.PropertyImage, iid)
+        if im and im.org_id == user.org_id and im.property_id == p.id:
+            im.sort_order = idx
+    _invalidate_rendered(db, property_id=p.id)
+    db.commit(); return {"message": "Order saved."}
+
+@app.post("/api/images/{image_id}/transform")
+def transform(image_id: str, body: TransformIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    src = abs_path(im.file_path, user.org_id)
+    dest = src.with_name(secrets.token_hex(8) + ".jpg")
+    old_path = im.file_path
+    try:
+        w, h = transform_image(src, dest, rotate=body.rotate, crop=body.crop)
+    except ValueError as e:
+        err(400, str(e), "validation",
+            "Rotate must be 0, 90, 180 or 270, and crop x/y/w/h must be "
+            "numbers with positive width and height.")
+    im.file_path = rel(dest); im.width, im.height = w, h; im.bytes = dest.stat().st_size
+    try:
+        from .images import make_thumb
+        _tdest = dest.with_name(dest.stem + "-thumb.jpg")
+        make_thumb(dest, _tdest); im.thumb_path = rel(_tdest)
+    except Exception:
+        pass
+    if old_path and old_path != im.file_path:
+        try: abs_path(old_path, user.org_id).unlink(missing_ok=True)
+        except Exception: pass
+    # Content changed: previous clean no longer matches. Reset and re-check.
+    for rp in (im.cleaned_path, im.cleaned_thumb_path,
+               getattr(im, "replacement_path", None),
+               getattr(im, "replacement_thumb_path", None),
+               getattr(im, "enhanced_path", None),
+               getattr(im, "enhanced_thumb_path", None)):
+        if rp:
+            try: abs_path(rp, user.org_id).unlink(missing_ok=True)
+            except Exception: pass
+    im.cleaned_path = None; im.cleaned_thumb_path = None
+    im.clean_status = "none"; im.clean_confidence = 0.0; im.clean_method = ""
+    im.clean_progress = 0.0; im.clean_regions = []; im.clean_error = ""
+    im.clean_error_code = ""; im.clean_updated_at = None
+    im.wm_status = ""; im.wm_class = ""; im.wm_confidence = 0.0
+    im.wm_evidence = {}; im.wm_checked_at = None
+    im.replacement_status = ""; im.replacement_path = None
+    im.replacement_thumb_path = None; im.replacement_confidence = 0.0
+    im.replacement_source = ""; im.replacement_checked_at = None
+    im.enhanced_path = None; im.enhanced_thumb_path = None
+    im.enhance_applied = []; im.enhance_base = ""
+    im.content_hash = wm.content_hash_of(dest.read_bytes())
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.commit()
+    if im.auto_clean:
+        wms = wm_settings(db, user.org_id)
+        wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
+        db.refresh(im)
+    return image_json(im)
+
+@app.delete("/api/images/{image_id}")
+def delete_image(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    for rp in (im.file_path, im.original_path, im.thumb_path,
+               im.cleaned_path, im.cleaned_thumb_path,
+               getattr(im, "replacement_path", None),
+               getattr(im, "replacement_thumb_path", None),
+               getattr(im, "enhanced_path", None),
+               getattr(im, "enhanced_thumb_path", None)):
+        if rp:
+            try: abs_path(rp, user.org_id).unlink(missing_ok=True)
+            except Exception: pass
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.delete(im); db.commit(); return {"message": "Image deleted."}
+
+@app.post("/api/images/{image_id}/signed-url")
+def signed_url(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    tok = security.sign_file_token(im.id, user.org_id)
+    return {"url": f"/api/images/{im.id}/file?token={tok}",
+            "thumb_url": f"/api/images/{im.id}/thumb?token={tok}",
+            "original_url": f"/api/images/{im.id}/original-file?token={tok}",
+            "cleaned_url": (f"/api/images/{im.id}/cleaned-file?token={tok}"
+                            if im.cleaned_path else None),
+            "replacement_url": (f"/api/images/{im.id}/replacement-file?token={tok}"
+                                if getattr(im, "replacement_path", None) else None),
+            "enhanced_url": (f"/api/images/{im.id}/enhanced-file?token={tok}"
+                             if getattr(im, "enhanced_path", None) else None),
+            "expires_in": 900}
+
+def _image_file(image_id, request, db, kind="effective"):
+    im = db.get(models.PropertyImage, image_id)
+    if not im: err(404, "Image not found.", "not_found", "")
+    token = request.query_params.get("token", "")
+    if token and security.verify_file_token(im.id, im.org_id, token):
+        pass
+    else:
+        user = current_user(request, db)
+        if im.org_id != user.org_id: err(404, "Image not found.", "not_found", "")
+    if kind == "thumb":
+        rp = wm.effective_thumb_rel_path(im)
+    elif kind == "original":
+        rp = im.original_path or im.file_path
+    elif kind == "cleaned":
+        rp = im.cleaned_path
+        if not rp: err(404, "No cleaned copy yet.", "not_found", "Run Clean first.")
+    elif kind == "cleaned_thumb":
+        rp = im.cleaned_thumb_path
+        if not rp: err(404, "No cleaned thumbnail yet.", "not_found", "Run Clean first.")
+    elif kind == "replacement":
+        rp = getattr(im, "replacement_path", None)
+        if not rp: err(404, "No replacement original yet.", "not_found", "Replace this photo with its clean original first.")
+    elif kind == "replacement_thumb":
+        rp = getattr(im, "replacement_thumb_path", None)
+        if not rp: err(404, "No replacement thumbnail yet.", "not_found", "Replace this photo with its clean original first.")
+    elif kind == "enhanced":
+        rp = getattr(im, "enhanced_path", None)
+        if not rp: err(404, "No improved copy yet.", "not_found", "Turn on photo improvement first.")
+    elif kind == "enhanced_thumb":
+        rp = getattr(im, "enhanced_thumb_path", None)
+        if not rp: err(404, "No improved thumbnail yet.", "not_found", "Turn on photo improvement first.")
+    else:  # effective: cleaned when accepted, else original
+        rp = wm.effective_rel_path(im)
+    path = abs_path(rp, im.org_id)
+    if not path.exists(): err(404, "Image file is missing.", "not_found", "Upload the photo again.")
+    return FileResponse(path, media_type="image/jpeg")
+
+@app.get("/api/images/{image_id}/file")
+def image_file(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="effective")
+
+@app.get("/api/images/{image_id}/thumb")
+def image_thumb(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="thumb")
+
+@app.get("/api/images/{image_id}/original-file")
+def image_original_file(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="original")
+
+@app.get("/api/images/{image_id}/cleaned-file")
+def image_cleaned_file(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="cleaned")
+
+@app.get("/api/images/{image_id}/cleaned-thumb")
+def image_cleaned_thumb(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="cleaned_thumb")
+
+@app.get("/api/images/{image_id}/replacement-file")
+def image_replacement_file(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="replacement")
+
+@app.get("/api/images/{image_id}/replacement-thumb")
+def image_replacement_thumb(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="replacement_thumb")
+
+@app.get("/api/images/{image_id}/enhanced-file")
+def image_enhanced_file(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="enhanced")
+
+@app.get("/api/images/{image_id}/enhanced-thumb")
+def image_enhanced_thumb(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="enhanced_thumb")
+
+# ---------- branding ----------
+PROTECTED_FIELDS = {"price_amount","price_currency","price_period","area_value","area_unit",
+                    "bedrooms","bathrooms","kitchens","floors","parking","city","area_name",
+                    "address","latitude","longitude","construction_year"}
+def _all_property_text(prop):
+    parts = []
+    for f in (prop.fields or {}).values():
+        if isinstance(f, dict) and isinstance(f.get("value"), str):
+            parts.append(f["value"])
+    for lst in (prop.features or [], prop.amenities or [], prop.nearby or []):
+        for f in lst:
+            v = f.get("value") if isinstance(f, dict) else f
+            if isinstance(v, str): parts.append(v)
+    return "\n".join(parts)
+
+def branding_changes(prop, profile):
+    # Scan every text field (title, overview, description, address, features…)
+    # so approved replacement leaves no old agency details anywhere.
+    text = _all_property_text(prop)
+    detected = detect_branding(text, prop.previous_branding or {})
+    # Never propose replacing the user's own current details with themselves.
+    from .parser import normalize_phone
+    own_phones = {normalize_phone(x) for x in (profile.phones or []) + [profile.whatsapp or ""] if x}
+    detected["phones"] = [x for x in detected.get("phones", []) if normalize_phone(x) not in own_phones]
+    if profile.email:
+        detected["emails"] = [x for x in detected.get("emails", [])
+                              if x.lower() != profile.email.lower()]
+    own_social = {str(v).lower() for v in (profile.social or {}).values() if v}
+    detected["handles"] = [x for x in detected.get("handles", []) if x.lower() not in own_social]
+    changes = []
+    def add(kind, original, replacement, reason):
+        if not original: return
+        cid = hashlib.sha256(f"{kind}|{original}".encode()).hexdigest()[:16]
+        if any(c["id"] == cid for c in changes): return
+        changes.append({"id": cid, "kind": kind, "field": "description", "original": original,
+                        "replacement": replacement or "", "reason": reason})
+    for ph in detected.get("phones", []):
+        repl = (profile.phones or [profile.whatsapp])[0] if (profile.phones or profile.whatsapp) else ""
+        add("phone", ph, repl, "Replace previous contact phone with your profile phone.")
+    for em in detected.get("emails", []):
+        add("email", em, profile.email, "Replace previous email with your profile email.")
+    for u in detected.get("urls", []):
+        if profile.website and profile.website.rstrip("/") in u: continue
+        add("url", u, profile.website, "Replace previous website/link with yours.")
+    social_vals = list((profile.social or {}).values())
+    for h in detected.get("handles", []):
+        add("handle", h, social_vals[0] if social_vals else "", "Replace/remove previous social handle.")
+    for name in detected.get("company_names", []):
+        if name.lower() != (profile.name or "").lower():
+            add("company_name", name, profile.name, "Replace previous company name with yours.")
+    for name in detected.get("agent_names", []):
+        add("agent_name", name, profile.name,
+            "Agent identity change — only apply if you are authorized to replace this contact.")
+    warnings = ["Only contact/branding text is changed. Price, area, rooms, location and legal details are never touched.",
+                "Only apply changes for content you are authorized to reuse."]
+    return changes, warnings, detected
+
+@app.post("/api/branding/propose")
+def branding_propose(body: BrandingProposeIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    prop = org_get(db, models.Property, body.property_id, user, "Property")
+    profile = org_get(db, models.CompanyProfile, body.profile_id, user, "Profile")
+    changes, warnings, detected = branding_changes(prop, profile)
+    prop.previous_branding = detected; db.commit()
+    return {"changes": changes, "warnings": warnings}
+
+@app.post("/api/branding/apply")
+def branding_apply(body: BrandingApplyIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    if not body.attestation:
+        err(400, "Authorization confirmation is required before applying branding changes.",
+            "attestation_required", "Tick the authorization confirmation and try again.")
+    prop = org_get(db, models.Property, body.property_id, user, "Property")
+    profile = org_get(db, models.CompanyProfile, body.profile_id, user, "Profile")
+    changes, _, _ = branding_changes(prop, profile)
+    selected = [c for c in changes if c["id"] in set(body.change_ids)]
+    fields = dict(prop.fields or {}); summary = []
+    _URDU = {"0": "0۰٠", "1": "1۱١", "2": "2۲٢", "3": "3۳٣", "4": "4۴٤",
+             "5": "5۵٥", "6": "6۶٦", "7": "7۷٧", "8": "8۸٨", "9": "9۹٩"}
+    def scrub(val, c):
+        if not isinstance(val, str) or not val: return val
+        repl = c["replacement"] or ""
+        if c["kind"] == "phone":
+            digits = re.sub(r"\D", "", c["original"])
+            variants = {digits}
+            if digits.startswith("0"): variants.add("92" + digits[1:]); variants.add("+92" + digits[1:])
+            if digits.startswith("92"): variants.add("0" + digits[2:])
+            for v in sorted(variants, key=len, reverse=True):
+                pat = r"[\s\-().]?".join("[" + _URDU.get(ch, re.escape(ch)) + "]" if ch.isdigit()
+                                           else re.escape(ch) for ch in v)
+                val = re.sub(pat, repl, val)
+        elif c["kind"] == "url":
+            variants = {c["original"],
+                        re.sub(r"^https?://", "", c["original"], flags=re.I),
+                        re.sub(r"^(https?://)?(www\.)?", "", c["original"], flags=re.I)}
+            for v in sorted((x.rstrip("/") for x in variants if x), key=len, reverse=True):
+                val = re.sub(re.escape(v) + r"/?", repl, val, flags=re.I)
+        else:  # email / handle / company_name / agent_name: case-insensitive
+            val = re.sub(re.escape(c["original"]), repl, val, flags=re.I)
+        val = re.sub(r"[ \t]{2,}", " ", val)
+        val = re.sub(r"\n{3,}", "\n\n", val)
+        return val.strip(" \t\n-–—·,;:")
+    # Numeric/protected facts are never rewritten; every TEXT field is scrubbed
+    # (title, overview, description, address, finish, status, …).
+    numeric_fields = {"price_amount", "price_currency", "price_period", "area_value",
+                      "area_unit", "bedrooms", "bathrooms", "kitchens", "floors",
+                      "parking", "latitude", "longitude", "construction_year"}
+    for c in selected:
+        for k, f in list(fields.items()):
+            if k in numeric_fields or not isinstance(f, dict): continue
+            if isinstance(f.get("value"), str):
+                nf = dict(f); nf["value"] = scrub(f["value"], c)
+                fields[k] = nf
+        for attr in ("features", "amenities", "nearby"):
+            lst = getattr(prop, attr) or []
+            cleaned = []
+            for f in lst:
+                if isinstance(f, dict) and isinstance(f.get("value"), str):
+                    nf = dict(f); nf["value"] = scrub(f["value"], c)
+                    if nf["value"]: cleaned.append(nf)
+                elif isinstance(f, str):
+                    v = scrub(f, c)
+                    if v: cleaned.append(v)
+                else:
+                    cleaned.append(f)
+            setattr(prop, attr, cleaned)
+        summary.append(f"{c['kind']}: '{c['original']}' → '{c['replacement'] or '(removed)'}'")
+    # Applied branding must not resurface from stored detection data.
+    pb = dict(prop.previous_branding or {})
+    applied_originals = {c["original"].lower() for c in selected}
+    for k, vals in list(pb.items()):
+        if isinstance(vals, list):
+            pb[k] = [v for v in vals if str(v).lower() not in applied_originals]
+    prop.previous_branding = pb
+    if body.add_source_credit and prop.source_url:
+        f = dict(fields.get("description_clean") or make_field("", "manual", "", 1.0))
+        credit = f"Source: {prop.source_url}"
+        if credit not in str(f.get("value") or ""):
+            f["value"] = (str(f.get("value") or "").rstrip() + "\n" + credit).strip()
+            fields["description_clean"] = f; summary.append("Added source credit.")
+    prop.fields = fields
+    audit(db, user, "branding_apply", f"property={prop.id} changes={len(selected)} source_credit={body.add_source_credit}")
+    _invalidate_rendered(db, property_id=prop.id)
+    db.commit()
+    return {"property": property_json(db, prop), "summary": summary}
+
+# ---------- templates & brochures ----------
+@app.get("/api/templates")
+def templates(user=Depends(current_user)):
+    return brochure_mod.list_templates()
+
+@app.get("/api/templates/{template_id}/thumb")
+def template_thumb(template_id: str, user=Depends(current_user)):
+    if template_id not in {t["id"] for t in brochure_mod.BUILTIN_TEMPLATES}:
+        err(404, "Template not found.", "not_found",
+            "Choose one of the listed designs.")
+    # Real rendered thumbnail asset shipped with the theme, when present.
+    if re.fullmatch(r"[a-z0-9-]+", template_id or ""):
+        thumb = config.TEMPLATES_DIR / "thumbs" / f"{template_id}.png"
+        if thumb.exists():
+            return FileResponse(thumb, media_type="image/png")
+    from PIL import Image, ImageDraw
+    tmpl = next((t for t in brochure_mod.BUILTIN_TEMPLATES if t["id"] == template_id), None)
+    colors = (tmpl or {}).get("colors", {"primary": "#eeeeee", "accent": "#333333"})
+    def rgb(h):
+        h = h.lstrip("#"); return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
+    im = Image.new("RGB", (420, 594), rgb(colors.get("primary", "#eeeeee")))
+    d = ImageDraw.Draw(im)
+    d.rectangle([30, 30, 390, 300], fill=rgb(colors.get("accent", "#333333")))
+    d.rectangle([30, 330, 320, 355], fill=rgb(colors.get("accent", "#333333")))
+    d.rectangle([30, 375, 260, 392], fill=(150, 150, 150))
+    d.rectangle([30, 405, 290, 422], fill=(170, 170, 170))
+    buf = io.BytesIO(); im.save(buf, "PNG")
+    return Response(buf.getvalue(), media_type="image/png")
+
+def brochure_snapshot(b):
+    return {"template_id": b.template_id, "layout": b.layout, "language": b.language,
+            "profile_id": b.profile_id, "title": b.title, "settings": b.settings or {}, "status": b.status}
+
+def add_revision(db, b, note=""):
+    last = db.scalar(select(func.max(models.BrochureRevision.rev)).where(
+        models.BrochureRevision.brochure_id == b.id)) or 0
+    rev = models.BrochureRevision(org_id=b.org_id, brochure_id=b.id, rev=last + 1,
+                                  snapshot=brochure_snapshot(b), note=note)
+    db.add(rev)
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        last = db.scalar(select(func.max(models.BrochureRevision.rev)).where(
+            models.BrochureRevision.brochure_id == b.id)) or 0
+        rev = models.BrochureRevision(org_id=b.org_id, brochure_id=b.id, rev=last + 1,
+                                      snapshot=brochure_snapshot(b), note=note)
+        db.add(rev); db.flush()
+    return rev
+
+@app.post("/api/brochures")
+def create_brochure(body: BrochureIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    prop = org_get(db, models.Property, body.property_id, user, "Property")
+    if body.profile_id: org_get(db, models.CompanyProfile, body.profile_id, user, "Profile")
+    if body.layout not in ("a4", "digital"):
+        err(400, "Layout must be 'a4' or 'digital'.", "bad_layout", "Choose A4 print or digital layout.")
+    _tid = brochure_mod.normalize_template_id(body.template_id)
+    if _tid is None:
+        err(400, "That design is not available.", "bad_template", "Choose one of the listed designs.")
+    body.template_id = _tid  # legacy design migrates to the v2.5 default
+    if body.language not in ("en", "ur"):
+        err(400, "Language must be 'en' or 'ur'.", "validation", "Choose English or Urdu.")
+    title = body.title or str((prop.fields or {}).get("title", {}).get("value") or "Brochure")
+    settings = dict(body.settings or {})
+    if body.profile_id and "profile_snapshot" not in settings:
+        prof = db.get(models.CompanyProfile, body.profile_id)
+        settings["profile_snapshot"] = profile_snapshot(prof)
+    settings.setdefault("auto_clean", True)  # watermark auto-clean default ON per brochure
+    b = models.Brochure(org_id=user.org_id, property_id=prop.id, profile_id=body.profile_id,
+                        template_id=body.template_id, layout=body.layout, language=body.language,
+                        title=title, settings=settings)
+    db.add(b); db.flush(); add_revision(db, b, "created"); db.commit()
+    if settings.get("auto_clean", True):
+        wms = wm_settings(db, user.org_id)
+        for im in db.scalars(select(models.PropertyImage).where(
+                models.PropertyImage.property_id == prop.id)).all():
+            if im.auto_clean and im.clean_status == "none" and im.clean_updated_at is None:
+                wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
+    return brochure_json(b)
+
+@app.get("/api/brochures")
+def list_brochures(search: str = "", status: str = "", template: str = "", type: str = "",
+                   db: Session = Depends(get_db), user=Depends(current_user)):
+    q = select(models.Brochure).where(models.Brochure.org_id == user.org_id,
+                                      models.Brochure.deleted_at.is_(None))
+    if status: q = q.where(models.Brochure.status == status)
+    if template: q = q.where(models.Brochure.template_id == template)
+    if type: q = q.where(models.Brochure.layout == type)
+    rows = db.scalars(q.order_by(models.Brochure.updated_at.desc()).limit(500)).all()
+    if search:
+        rows = [b for b in rows if search.lower() in (b.title or "").lower()]
+    return [brochure_json(b) for b in rows]
+
+@app.get("/api/brochures/{brochure_id}")
+def get_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    return brochure_json(org_get_brochure(db, brochure_id, user))
+
+@app.patch("/api/brochures/{brochure_id}")
+def patch_brochure(brochure_id: str, body: BrochurePatchIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    clear_profile = body.profile_id == ""  # explicit clear; null = no change
+    if body.profile_id:
+        org_get(db, models.CompanyProfile, body.profile_id, user, "Profile")
+    if body.template_id:
+        _tid = brochure_mod.normalize_template_id(body.template_id)
+        if _tid is None:
+            err(400, "That design is not available.", "bad_template", "Choose one of the listed designs.")
+        body.template_id = _tid  # legacy design migrates to the v2.5 default
+    if body.layout and body.layout not in ("a4", "digital"):
+        err(400, "Layout must be 'a4' or 'digital'.", "bad_layout", "Choose A4 print or digital layout.")
+    if body.language and body.language not in ("en", "ur"):
+        err(400, "Language must be 'en' or 'ur'.", "validation", "Choose English or Urdu.")
+    if body.status and body.status not in ("draft", "final"):
+        err(400, "Status must be draft or final.", "validation", "Choose Draft or Final.")
+    changed = False
+    for k in ("template_id", "layout", "language", "profile_id", "title", "status"):
+        v = getattr(body, k)
+        if k == "profile_id" and clear_profile:
+            continue
+        if v is not None and getattr(b, k) != v:
+            setattr(b, k, v); changed = True
+    if body.settings is not None and body.settings != b.settings:
+        b.settings = body.settings; changed = True
+    if clear_profile and (b.profile_id is not None
+                          or "profile_snapshot" in (b.settings or {})):
+        b.profile_id = None
+        st = dict(b.settings or {}); st.pop("profile_snapshot", None)
+        b.settings = st; changed = True
+    if body.profile_id is not None and body.profile_id:
+        prof = db.get(models.CompanyProfile, body.profile_id)
+        if prof and prof.org_id == user.org_id:
+            st = dict(b.settings or {}); st["profile_snapshot"] = profile_snapshot(prof)
+            b.settings = st
+    if changed:
+        b.rendered = {}  # never serve a stale PDF after an edit
+        add_revision(db, b, "settings change")
+    db.commit(); return brochure_json(b)
+
+@app.delete("/api/brochures/{brochure_id}")
+def delete_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    b.deleted_at = datetime.now(timezone.utc); db.commit()
+    return {"message": "Brochure deleted. You can undo this.", "id": b.id}
+
+@app.post("/api/brochures/{brochure_id}/restore-delete")
+def restore_delete(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user, allow_deleted=True)
+    b.deleted_at = None; db.commit(); return brochure_json(b)
+
+@app.post("/api/brochures/{brochure_id}/duplicate")
+def duplicate_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    copy = models.Brochure(org_id=user.org_id, property_id=b.property_id, profile_id=b.profile_id,
+                           template_id=brochure_mod.resolve_template_id(b.template_id), layout=b.layout, language=b.language,
+                           title=(b.title or "Brochure") + " (copy)",
+                           settings=json.loads(json.dumps(b.settings or {})))
+    db.add(copy); db.flush(); add_revision(db, copy, "duplicated"); db.commit()
+    return brochure_json(copy)
+
+@app.post("/api/brochures/{brochure_id}/finalize")
+def finalize_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    b.status = "final"; add_revision(db, b, "finalized"); db.commit()
+    return brochure_json(b)
+
+@app.post("/api/brochures/{brochure_id}/regenerate-profile")
+def regenerate_profile(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    """Apply the CURRENT company profile to an existing brochure (explicit user action)."""
+    b = org_get_brochure(db, brochure_id, user)
+    if not b.profile_id:
+        err(400, "This brochure has no company profile.", "no_profile",
+            "Choose a company profile first, then regenerate.")
+    prof = org_get(db, models.CompanyProfile, b.profile_id, user, "Profile")
+    st = dict(b.settings or {}); st["profile_snapshot"] = profile_snapshot(prof)
+    b.settings = st; b.rendered = {}
+    add_revision(db, b, "regenerated with updated profile")
+    db.commit(); return brochure_json(b)
+
+def build_brochure_html(db, user, b):
+    prop = org_get(db, models.Property, b.property_id, user, "Property")
+    profile = db.get(models.CompanyProfile, b.profile_id) if b.profile_id else None
+    if profile and profile.org_id != user.org_id: profile = None
+    snap = (b.settings or {}).get("profile_snapshot")
+    if snap: profile = snap  # snapshot wins: profile edits apply to new brochures only
+    imgs = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == prop.id, models.PropertyImage.included.is_(True))
+        .order_by(models.PropertyImage.is_main.desc(), models.PropertyImage.sort_order)).all()
+    # Enhancement: brochure setting wins; absent = organization setting.
+    _enh = (b.settings or {}).get("enhance")
+    enhance_on = wm.enhance_settings(db, user.org_id)["enabled"] \
+        if _enh is None else bool(_enh)
+    files = []
+    for im in imgs:
+        # Accepted replacement / cleaned copy wins; flagged /
+        # kept_original / unprocessed images render the original.
+        # The enhanced copy is used when enhancement is on.
+        p = abs_path(wm.brochure_image_rel_path(db, im, enhance_on),
+                     user.org_id)
+        if p.exists(): files.append(p)
+    _lp = profile.get("logo_path") if isinstance(profile, dict) else getattr(profile, "logo_path", None)
+    logo = abs_path(_lp, user.org_id) if _lp else None
+    caps = [im.caption or "" for im in imgs if abs_path(wm.base_rel_path(im), user.org_id).exists()]
+    return brochure_mod.build_html(b, prop, profile, files, logo, captions=caps)
+
+@app.post("/api/brochures/{brochure_id}/preview")
+def preview_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    html_text = build_brochure_html(db, user, b)
+    out_dir = org_dir(user.org_id) / "brochures" / b.id
+    try:
+        files = brochure_mod.render(html_text, out_dir, "preview", b.layout, "png")
+    except Exception as e:
+        err(500, "Preview rendering failed.", "render_failed",
+            "Try again; if it keeps failing, reduce photo sizes or choose another template.")
+    rendered = dict(b.rendered or {}); rendered["preview"] = [rel(f) for f in files]; b.rendered = rendered
+    db.commit()
+    tok = security.sign_file_token(b.id, user.org_id)
+    return {"pages": [{"image_url": f"/api/brochures/{b.id}/preview/{i+1}?token={tok}"}
+                      for i in range(len(files))],
+            "html_url": f"/api/brochures/{b.id}/html?token={tok}"}
+
+def _brochure_file_access(brochure_id, request, db):
+    b = db.get(models.Brochure, brochure_id)
+    if not b or b.deleted_at: err(404, "Brochure not found.", "not_found", "")
+    token = request.query_params.get("token", "")
+    if token and security.verify_file_token(b.id, b.org_id, token):
+        return b
+    user = current_user(request, db)
+    if b.org_id != user.org_id: err(404, "Brochure not found.", "not_found", "")
+    return b
+
+@app.get("/api/brochures/{brochure_id}/preview/{page}")
+def preview_page(brochure_id: str, page: int, request: Request, db: Session = Depends(get_db)):
+    b = _brochure_file_access(brochure_id, request, db)
+    pages = (b.rendered or {}).get("preview") or []
+    if page < 1 or page > len(pages): err(404, "Preview page not found.", "not_found", "Generate the preview again.")
+    return FileResponse(abs_path(pages[page - 1], b.org_id), media_type="image/png")
+
+@app.get("/api/brochures/{brochure_id}/html")
+def brochure_html_ep(brochure_id: str, request: Request, db: Session = Depends(get_db)):
+    b = _brochure_file_access(brochure_id, request, db)
+    # Build with a minimal user shim scoped to the brochure's org
+    class _U: org_id = b.org_id; id = ""
+    return Response(build_brochure_html(db, _U(), b), media_type="text/html")
+
+@app.post("/api/brochures/{brochure_id}/render")
+def render_brochure(brochure_id: str, body: RenderIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    if body.format not in ("pdf", "png", "jpg"):
+        err(400, "Format must be pdf, png or jpg.", "bad_format", "Choose PDF for print, PNG/JPG for sharing.")
+    job = models.Job(org_id=user.org_id, user_id=user.id, kind="render", brochure_id=b.id,
+                     payload={"format": body.format}, message="Queued")
+    db.add(job); db.commit()
+    return {"job_id": job.id}
+
+@app.get("/api/brochures/{brochure_id}/download")
+def download_brochure(brochure_id: str, format: str = "pdf",
+                      db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    if format not in ("pdf", "png", "jpg", "preview"):
+        err(400, "Format must be pdf, png or jpg.", "bad_format", "Choose PDF for print, PNG/JPG for sharing.")
+    rendered = b.rendered or {}
+    files = rendered.get(format)
+    if not files:
+        err(404, f"No {format.upper()} has been generated yet.", "not_rendered",
+            "Tap Download/Render first and wait for it to finish.")
+    if isinstance(files, str): files = [files]
+    paths = [abs_path(f, user.org_id) for f in files]
+    paths = [p for p in paths if p.exists()]
+    if not paths: err(404, "Rendered file is missing.", "not_found", "Render the brochure again.")
+    safe_title = re.sub(r"[^A-Za-z0-9 _-]", "", b.title or "brochure").strip() or "brochure"
+    if len(paths) == 1:
+        media = {"pdf": "application/pdf", "png": "image/png", "jpg": "image/jpeg", "preview": "image/png"}[format]
+        return FileResponse(paths[0], media_type=media, filename=f"{safe_title}.{format}")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in paths: z.write(p, p.name)
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_title}-{format}.zip"'})
+
+@app.get("/api/brochures/{brochure_id}/revisions")
+def list_revisions(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    rows = db.scalars(select(models.BrochureRevision).where(
+        models.BrochureRevision.brochure_id == b.id).order_by(models.BrochureRevision.rev.desc())).all()
+    return [{"id": r.id, "rev": r.rev, "note": r.note, "snapshot": r.snapshot,
+             "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
+
+@app.post("/api/brochures/{brochure_id}/revisions/{rev}/restore")
+def restore_revision(brochure_id: str, rev: int, db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    r = db.scalar(select(models.BrochureRevision).where(
+        models.BrochureRevision.brochure_id == b.id, models.BrochureRevision.rev == rev))
+    if not r: err(404, "Revision not found.", "not_found", "")
+    snap = r.snapshot or {}
+    for k in ("template_id", "layout", "language", "profile_id", "title", "status"):
+        if k in snap: setattr(b, k, snap[k])
+    b.settings = snap.get("settings") or {}
+    b.rendered = {}
+    add_revision(db, b, f"restored rev {rev}"); db.commit()
+    return brochure_json(b)
+
+# ---------- backup / export / restore ----------
+def build_export_zip(db, org_id) -> bytes:
+    buf = io.BytesIO()
+    def rows(model):
+        return db.scalars(select(model).where(model.org_id == org_id)).all()
+    data = {"version": 1, "exported_at": datetime.now(timezone.utc).isoformat(),
+            "profiles": [{k: getattr(p, k) for k in ("id","name","tagline","phones","whatsapp","email",
+                          "address","website","social","colors","font","footer","language",
+                          "default_template","logo_path")} for p in rows(models.CompanyProfile)],
+            "properties": [{"id": p.id, "source_url": p.source_url, "status": p.status, "fields": p.fields,
+                            "features": p.features, "amenities": p.amenities, "nearby": p.nearby,
+                            "previous_branding": p.previous_branding, "warnings": p.warnings,
+                            "conflicts": p.conflicts, "completeness": p.completeness,
+                            "extra_specs": getattr(p, "extra_specs", None) or [],
+                            "extraction": getattr(p, "extraction", None) or {}}
+                           for p in rows(models.Property)],
+            "images": [{"id": i.id, "property_id": i.property_id, "file_path": i.file_path,
+                        "original_path": i.original_path, "thumb_path": i.thumb_path, "width": i.width,
+                        "height": i.height, "bytes": i.bytes, "caption": i.caption,
+                        "included": i.included, "is_main": i.is_main, "sort_order": i.sort_order,
+                        "warnings": i.warnings, "phash": i.phash, "source": i.source,
+                        "source_url": i.source_url, "source_site": i.source_site,
+                        "content_hash": i.content_hash, "rights_status": i.rights_status,
+                        "auto_clean": i.auto_clean, "clean_status": i.clean_status,
+                        "clean_confidence": i.clean_confidence, "clean_method": i.clean_method,
+                        "cleaned_path": i.cleaned_path, "cleaned_thumb_path": i.cleaned_thumb_path,
+                        "clean_coverage": i.clean_coverage, "clean_regions": i.clean_regions}
+                       for i in rows(models.PropertyImage)],
+            "brochures": [{"id": b.id, "property_id": b.property_id, "profile_id": b.profile_id,
+                           "template_id": b.template_id, "layout": b.layout, "language": b.language,
+                           "status": b.status, "title": b.title, "settings": b.settings}
+                          for b in rows(models.Brochure) if not b.deleted_at],
+            "settings": _settings_out(get_settings(db, org_id)[1])}
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("data.json", json.dumps(data, ensure_ascii=False, indent=1))
+        base = config.DATA_DIR / "orgs" / org_id
+        if base.exists():
+            for f in base.rglob("*"):
+                if f.is_file() and "backups" not in f.parts:
+                    z.write(f, "files/" + str(f.relative_to(base)))
+    return buf.getvalue()
+
+@app.get("/api/export")
+def export_ep(db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    data = build_export_zip(db, user.org_id)
+    audit(db, user, "export", ""); db.commit()
+    return Response(data, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="brochure-export.zip"'})
+
+@app.post("/api/backup")
+def backup_ep(db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    data = build_export_zip(db, user.org_id)
+    dest = org_dir(user.org_id) / "backups"; dest.mkdir(exist_ok=True)
+    path = dest / f"backup-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.zip"
+    path.write_bytes(data)
+    row = models.Backup(org_id=user.org_id, file_path=rel(path), bytes=len(data))
+    db.add(row); audit(db, user, "backup", path.name); db.commit()
+    return {"backup_id": row.id, "bytes": len(data)}
+
+@app.get("/api/backups")
+def list_backups(db: Session = Depends(get_db), user=Depends(current_user)):
+    rows = db.scalars(select(models.Backup).where(models.Backup.org_id == user.org_id)
+                      .order_by(models.Backup.created_at.desc())).all()
+    return [{"id": r.id, "bytes": r.bytes,
+             "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
+
+@app.post("/api/restore")
+async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    data = await _read_capped(file, 200 * 1024 * 1024)
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        infos = z.infolist()
+        if len(infos) > 5000 or sum(i.file_size for i in infos) > 500 * 1024 * 1024:
+            err(413, "That backup is too large to restore safely.", "too_large",
+                "Restore a smaller export, or split the backup.")
+        payload = json.loads(z.read("data.json"))
+        if not isinstance(payload, dict):
+            raise ValueError("bad payload")
+        for _k in ("profiles", "properties", "images", "brochures"):
+            if _k in payload and not isinstance(payload[_k], list):
+                raise ValueError("bad payload")
+        for _row in (payload.get("profiles") or []) + (payload.get("properties") or []):
+            if not isinstance(_row, dict) or not _row.get("id"):
+                raise ValueError("bad payload")
+    except ApiError:
+        raise
+    except Exception:
+        err(400, "That is not a valid export/backup ZIP.", "bad_backup",
+            "Upload a ZIP created by Export or Backup in this app.")
+    # Extract files into this org (path-traversal safe), remapping old org prefix
+    file_map = {}
+    base = org_dir(user.org_id)
+    _written = []
+    try:
+        for name in z.namelist():
+            if not name.startswith("files/") or name.endswith("/"): continue
+            rel_inside = name[len("files/"):]
+            dest = (base / rel_inside).resolve()
+            if base.resolve() not in dest.parents: continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(z.read(name))
+            _written.append(dest)
+            file_map[rel_inside] = rel(dest)
+    except Exception:
+        for _f in _written:
+            try: _f.unlink(missing_ok=True)
+            except Exception: pass
+        err(400, "Restore failed while reading the backup files.", "bad_backup",
+            "Upload the backup ZIP again; nothing was restored.")
+    def remap(old_path):
+        if not old_path: return None
+        parts = Path(old_path).parts
+        # old: orgs/<oldorg>/rest...
+        inside = str(Path(*parts[2:])) if len(parts) > 2 and parts[0] == "orgs" else old_path
+        return file_map.get(inside)
+    id_map = {}
+    for p in payload.get("profiles", []):
+        row = models.CompanyProfile(org_id=user.org_id, name=p.get("name",""), tagline=p.get("tagline",""),
+            phones=p.get("phones") or [], whatsapp=p.get("whatsapp",""), email=p.get("email",""),
+            address=p.get("address",""), website=p.get("website",""), social=p.get("social") or {},
+            colors=p.get("colors") or {}, font=p.get("font",""), footer=p.get("footer",""),
+            language=p.get("language","en"), default_template=brochure_mod.normalize_template_id(p.get("default_template")) or brochure_mod.DEFAULT_TEMPLATE_ID,
+            logo_path=remap(p.get("logo_path")))
+        db.add(row); db.flush(); id_map[p["id"]] = row.id
+    for p in payload.get("properties", []):
+        row = models.Property(org_id=user.org_id, source_url=p.get("source_url"), status=p.get("status","review"),
+            fields=p.get("fields") or {}, features=p.get("features") or [], amenities=p.get("amenities") or [],
+            nearby=p.get("nearby") or [], previous_branding=p.get("previous_branding") or {},
+            warnings=p.get("warnings") or [], conflicts=p.get("conflicts") or [],
+            completeness=p.get("completeness") or 0,
+            extra_specs=p.get("extra_specs") or [], extraction=p.get("extraction") or {})
+        db.add(row); db.flush(); id_map[p["id"]] = row.id
+    for i in payload.get("images", []):
+        if i.get("property_id") not in id_map: continue
+        fp = remap(i.get("file_path"))
+        if not fp: continue
+        db.add(models.PropertyImage(org_id=user.org_id, property_id=id_map[i["property_id"]],
+            file_path=fp, original_path=remap(i.get("original_path")), thumb_path=remap(i.get("thumb_path")),
+            width=i.get("width") or 0, height=i.get("height") or 0, bytes=i.get("bytes") or 0,
+            caption=i.get("caption") or "", included=i.get("included", True),
+            is_main=i.get("is_main", False), sort_order=i.get("sort_order") or 0,
+            warnings=i.get("warnings") or [], phash=i.get("phash") or "", source=i.get("source") or "upload",
+            source_url=i.get("source_url"), source_site=i.get("source_site") or "",
+            content_hash=i.get("content_hash") or "",
+            rights_status=wm.normalize_rights(i.get("rights_status")),
+            auto_clean=i.get("auto_clean", True),
+            clean_status=i.get("clean_status") or "none",
+            clean_confidence=i.get("clean_confidence") or 0.0,
+            clean_method=i.get("clean_method") or "",
+            cleaned_path=remap(i.get("cleaned_path")),
+            cleaned_thumb_path=remap(i.get("cleaned_thumb_path")),
+            clean_coverage=i.get("clean_coverage") or 0.0,
+            clean_regions=i.get("clean_regions") or []))
+    for b in payload.get("brochures", []):
+        if b.get("property_id") not in id_map: continue
+        row = models.Brochure(org_id=user.org_id, property_id=id_map[b["property_id"]],
+            profile_id=id_map.get(b.get("profile_id")), template_id=brochure_mod.normalize_template_id(b.get("template_id")) or brochure_mod.DEFAULT_TEMPLATE_ID,
+            layout=b.get("layout","a4"), language=b.get("language","en"), status=b.get("status","draft"),
+            title=b.get("title",""), settings=b.get("settings") or {})
+        db.add(row); db.flush(); add_revision(db, row, "restored")
+    audit(db, user, "restore", f"properties={len(payload.get('properties', []))}")
+    db.commit()
+    return {"message": "Restore complete (imported as new copies).",
+            "properties": len(payload.get("properties", [])),
+            "brochures": len(payload.get("brochures", []))}
+
+# ---------- AI / bookmarklet ----------
+@app.post("/api/ai/polish")
+def ai_polish(body: AiPolishIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    prop = org_get(db, models.Property, body.property_id, user, "Property")
+    settings = get_settings(db, user.org_id)[1]
+    ai_cfg = settings.get("ai") or {}
+    if not ai_cfg.get("enabled") and not config.AI_PROVIDER:
+        err(501, "AI polish is not configured on this server.", "ai_unconfigured",
+            "An admin can enable it in Settings → AI (free local Ollama or a Hugging Face model), "
+            "or use the built-in description, which needs no AI.")
+    if config.AI_PROVIDER and not ai_cfg.get("provider"):
+        ai_cfg = {"provider": config.AI_PROVIDER, "model": config.AI_MODEL, "base_url": config.AI_BASE_URL}
+    # Server-configured only when the effective provider/model/base are
+    # exactly the operator's env values; anything the org changed is
+    # org-chosen (no global key, no private hosts for non-local providers).
+    server_configured = bool(config.AI_PROVIDER) and \
+        (ai_cfg.get("provider") or "") == config.AI_PROVIDER and \
+        (ai_cfg.get("model") or "") == config.AI_MODEL and \
+        (ai_cfg.get("base_url") or "") == config.AI_BASE_URL
+    fields = prop.fields or {}
+    source = str((fields.get("description_original") or fields.get("description_clean") or {}).get("value") or "")
+    if not source:
+        err(400, "There is no description to polish yet.", "no_description",
+            "Add a description first, or generate one from the verified fields.")
+    try:
+        out = ai_mod.polish(ai_cfg, source, fields,
+                            server_configured=server_configured)
+    except ai_mod.AIUnconfigured as e:
+        err(501, str(e), "ai_unconfigured",
+            "Set a provider and model in Settings → AI (Ollama runs free locally), then try again.")
+    except ai_mod.FactsLockViolation as e:
+        err(422, str(e), "facts_lock",
+            "The AI text was rejected to avoid invented facts. The original description was kept; try again or edit manually.")
+    except Exception as e:
+        err(502, "AI provider request failed.", "ai_failed",
+            "Check the AI provider is running/reachable in Settings, or keep the built-in description.")
+    new_fields = dict(fields)
+    new_fields["description_clean"] = make_field(out, "ai_derived", ai_cfg.get("provider",""), 0.7)
+    prop.fields = new_fields; audit(db, user, "ai_polish", ai_cfg.get("provider",""))
+    _invalidate_rendered(db, property_id=prop.id)
+    db.commit()
+    return {"text": out, "ai_polished": True, "property": property_json(db, prop)}
+
+@app.get("/api/bookmarklet")
+def bookmarklet(user=Depends(current_user)):
+    # The bookmarklet runs on the listing site, so it must never see or store
+    # the app access token, and cross-origin fetch would be CORS-blocked.
+    # Instead it downloads a capture JSON file; the user uploads that file in
+    # the app (Upload tab) where they are already signed in.
+    code = ("javascript:(function(){try{var imgs=[];"
+            "document.querySelectorAll('img').forEach(function(i){"
+            "var u=i.currentSrc||i.src||i.getAttribute('data-src')||'';"
+            "if(u&&u.indexOf('data:')!==0&&imgs.indexOf(u)<0)imgs.push(u)});"
+            "var data={source_url:location.href,title:document.title,"
+            "html:document.documentElement.outerHTML,"
+            "text:document.body?document.body.innerText:'',"
+            "image_urls:imgs.slice(0,30),captured_at:new Date().toISOString()};"
+            "var blob=new Blob([JSON.stringify(data)],{type:'application/json'});"
+            "var a=document.createElement('a');a.href=URL.createObjectURL(blob);"
+            "a.download='listing-capture.json';document.body.appendChild(a);a.click();"
+            "setTimeout(function(){URL.revokeObjectURL(a.href);a.remove()},500);"
+            "alert('Listing captured. Open the app, go to Create Brochure, Upload, "
+            "and choose the downloaded listing-capture.json file.');"
+            "}catch(e){alert('Capture failed: '+e+'. Copy the listing text and paste it in the app instead.')}})()")
+    return {"code": code, "method": "bookmarklet_capture",
+            "capture_format": {"source_url": "string", "title": "string",
+                               "html": "string (optional)", "text": "string (optional)",
+                               "image_urls": ["string"], "captured_at": "ISO date string"},
+            "instructions": "Drag this to your bookmarks bar. On a listing page you are "
+                            "allowed to use, click it: a listing-capture.json file downloads. "
+                            "Then in the app choose Create Brochure, Upload, and select that "
+                            "file. No password or token is ever asked for on the listing site."}
+
+# ---------- job runner ----------
+_runner_started = False
+def _run_job(db, job):
+    user = db.get(models.User, job.user_id) if job.user_id else None
+    if not user:
+        # fall back to any user in org (e.g. after restore)
+        user = db.scalar(select(models.User).where(models.User.org_id == job.org_id))
+    if not user:
+        job.status = "failed"; job.error = "No user found for this job."; db.commit(); return
+    def progress(pct, msg):
+        db.refresh(job)
+        if job.cancel_requested: raise InterruptedError("Cancelled by user.")
+        job.progress = pct; job.message = msg; db.commit()
+    try:
+        if job.kind == "extract":
+            result = extraction.extract_from_url(job.payload["url"], progress)
+            progress(90, "Saving property and photos…")
+
+            def _cancelled():
+                db.refresh(job)
+                return bool(job.cancel_requested)
+
+            prop = save_extracted(db, user, result, job.payload["url"], method="url",
+                                  cancel_check=_cancelled)
+            job.property_id = prop.id
+            job.result = {"property_id": prop.id,
+                          "extraction": property_json(db, prop)["extraction"]}
+            audit(db, user, "extract_done", job.payload["url"])
+        elif job.kind == "clean":
+            wms = wm_settings(db, user.org_id)
+            try:
+                threshold = float(wms.get("confidence_threshold", wm.CONFIDENCE_THRESHOLD))
+            except Exception:
+                threshold = wm.CONFIDENCE_THRESHOLD
+            wm.run_clean_job(db, job,
+                             progress=lambda pct, msg: progress(int(pct * 100), msg),
+                             threshold=threshold)
+            audit(db, user, "image_clean",
+                  f"image={(job.payload or {}).get('image_id')} status={job.status}")
+            db.commit()
+            return
+        elif job.kind == "ai_setup":
+            wm.run_ai_setup_job(db, job,
+                                progress=lambda pct, msg: progress(int(pct * 100), msg))
+            audit(db, user, "watermark_ai_setup_done", job.status)
+            db.commit()
+            return
+        elif job.kind == "render":
+            progress(20, "Building brochure…")
+            b = org_get_brochure(db, job.brochure_id, user)
+            html_text = build_brochure_html(db, user, b)
+            progress(50, "Rendering pages…")
+            fmt = job.payload.get("format", "pdf")
+            out_dir = org_dir(user.org_id) / "brochures" / b.id
+            files = brochure_mod.render(html_text, out_dir, f"brochure-{fmt}", b.layout, fmt)
+            rendered = dict(b.rendered or {}); rendered[fmt] = [rel(f) for f in files]; b.rendered = rendered
+            add_revision(db, b, f"rendered {fmt}")
+            job.result = {"format": fmt, "download_url": f"/api/brochures/{b.id}/download?format={fmt}"}
+            audit(db, user, "render", f"brochure={b.id} format={fmt}")
+        db.refresh(job)
+        if job.cancel_requested:
+            job.status = "cancelled"; job.message = "Cancelled"; db.commit(); return
+        job.status = "done"; job.progress = 100; job.message = "Done"; db.commit()
+    except extraction.BlockedError as e:
+        job.status = "blocked"; job.error = str(e); job.fix = e.fix; job.message = "Blocked"
+        job.result = {"extraction": extraction.error_metadata(
+            (job.payload or {}).get("url", ""), "url", status="access_restricted",
+            error_code=e.code, error_message=str(e),
+            block_type=getattr(e, "block_type", None))}
+        db.commit()
+    except extraction.FetchError as e:
+        job.status = "failed"; job.error = str(e); job.fix = e.fix; job.message = "Failed"
+        job.result = {"extraction": extraction.error_metadata(
+            (job.payload or {}).get("url", ""), "url", status=e.status,
+            error_code=e.code, error_message=str(e))}
+        db.commit()
+    except extraction.SSRFError as e:
+        job.status = "failed"; job.error = str(e)
+        job.fix = "Paste a public listing link, or use Paste/Upload instead."
+        job.result = {"extraction": extraction.error_metadata(
+            (job.payload or {}).get("url", ""), "url", status="invalid_url",
+            error_code="invalid_url", error_message=str(e))}
+        db.commit()
+    except InterruptedError:
+        job.status = "cancelled"; job.message = "Cancelled"; db.commit()
+    except Exception as e:
+        job.status = "failed"; job.error = "The job failed on the server."
+        job.fix = "Try again; if it keeps failing, use Paste/Upload or check the server log."
+        if job.kind == "extract":
+            import logging
+            logging.getLogger("app").exception("Extract job failed")
+            job.result = {"extraction": extraction.error_metadata(
+                (job.payload or {}).get("url", ""), "url", status="failed",
+                error_code="failed",
+                error_message="The job failed on the server.")}
+        db.commit()
+
+def _runner_loop():
+    while True:
+        try:
+            db = SessionLocal()
+            try:
+                job = db.scalar(select(models.Job).where(models.Job.status == "queued")
+                                .order_by(models.Job.created_at).limit(1))
+                if job:
+                    job.status = "running"; job.progress = max(job.progress, 1); db.commit()
+                    _run_job(db, job)
+                else:
+                    time.sleep(0.7)
+            finally:
+                db.close()
+        except Exception:
+            time.sleep(2)
+
+def startup():
+    global _runner_started
+    init_db()
+    db = SessionLocal()
+    try:
+        # Resumable: requeue jobs interrupted by a restart
+        for job in db.scalars(select(models.Job).where(models.Job.status == "running")).all():
+            job.status = "queued"; job.message = "Re-queued after restart"
+        db.commit()
+        # Retention: delete rendered outputs older than each org's setting.
+        try:
+            cutoff_by_org = {}
+            for st in db.scalars(select(models.Settings)).all():
+                days = int((st.data or {}).get("retention_days") or 0)
+                if days > 0:
+                    cutoff_by_org[st.org_id] = datetime.now(timezone.utc) - timedelta(days=days)
+            if cutoff_by_org:
+                for b in db.scalars(select(models.Brochure)).all():
+                    cut = cutoff_by_org.get(b.org_id)
+                    if cut and b.updated_at and _aware(b.updated_at) < cut and b.rendered:
+                        b.rendered = {}
+                db.commit()
+        except Exception:
+            db.rollback()
+    finally:
+        db.close()
+    if not _runner_started and os.environ.get("BROCHURE_DISABLE_JOBS") != "1":
+        _runner_started = True
+        threading.Thread(target=_runner_loop, daemon=True, name="job-runner").start()
+
+from contextlib import asynccontextmanager as _acm
+@_acm
+async def _lifespan(_app):
+    startup()
+    yield
+app.router.lifespan_context = _lifespan
+
+from fastapi.staticfiles import StaticFiles as _StaticFiles
+
+
+class SpaStaticFiles(_StaticFiles):
+    """Serve built assets, but fall back to index.html for client-side
+    routes (/login, /create, …) so refresh/deep links work. API paths
+    keep their real 404s."""
+
+    async def get_response(self, path, scope):
+        from starlette.exceptions import HTTPException as _StarletteHTTPException
+        try:
+            return await super().get_response(path, scope)
+        except _StarletteHTTPException as exc:
+            if exc.status_code == 404 and not path.startswith("api/") \
+                    and scope.get("method") in ("GET", "HEAD"):
+                return await super().get_response("index.html", scope)
+            raise
+
+
+if config.FRONTEND_DIST and Path(config.FRONTEND_DIST).exists():
+    app.mount("/", SpaStaticFiles(directory=config.FRONTEND_DIST, html=True), name="frontend")

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Download — Property Brochure</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#f5ead9;background:linear-gradient(160deg,#17110c,#2b1d12 55%,#120d09);min-height:100vh}
+main{max-width:880px;margin:0 auto;padding:40px 20px 64px}
+h1{font-size:clamp(28px,5vw,44px);margin:0 0 8px;letter-spacing:.2px}
+.sub{color:#d8c3a5;line-height:1.55;margin:0 0 28px}
+.card{background:linear-gradient(150deg,rgba(255,235,205,.09),rgba(255,235,205,.03));border:1px solid rgba(216,178,122,.35);border-radius:18px;padding:24px;margin:18px 0;box-shadow:0 18px 40px rgba(0,0,0,.35)}
+.primary{display:inline-block;background:linear-gradient(135deg,#c99a5b,#8a5a2b);color:#fff8ec;text-decoration:none;font-weight:700;font-size:18px;padding:16px 26px;border-radius:12px;min-height:52px}
+.primary:focus-visible,a:focus-visible{outline:3px solid #e8c88a;outline-offset:3px}
+#detected{color:#e8c88a;font-weight:600}
+ul{list-style:none;padding:0;margin:0;display:grid;gap:10px}
+ul a{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#f5ead9;text-decoration:none;border:1px solid rgba(216,178,122,.3);border-radius:12px;padding:14px 16px;min-height:52px;align-items:center;background:rgba(0,0,0,.22)}
+ul a:hover{border-color:#c99a5b}small{color:#cbb391}
+h2{margin:0 0 14px;font-size:21px}li,p{line-height:1.6}.notes li{margin:8px 0}
+code{background:rgba(0,0,0,.4);padding:2px 6px;border-radius:6px}
+@media(max-width:560px){main{padding:24px 14px 48px}.card{padding:18px}.primary{display:block;text-align:center}}
+</style></head><body><main>
+<h1>Download Property Brochure</h1>
+<p class="sub">Free installers for computer and Android. On iPhone there is no download — add it to the Home Screen from Safari (steps below). The phone connects to the computer running the software, on the same Wi-Fi.</p>
+
+<section class="card" aria-labelledby="foryou">
+<h2 id="foryou">For this device</h2>
+<p id="detected">Checking your device…</p>
+<p><a class="primary" id="primaryBtn" href="PropertyBrochure-windows-setup.exe" download>Download</a></p>
+<p id="primaryNote"><small>If this is not your device, choose manually below.</small></p>
+</section>
+
+<section class="card"><h2>All downloads</h2><ul>
+<li><a href="PropertyBrochure-windows-setup.exe" download><span>Windows</span><small>PropertyBrochure-windows-setup.exe</small></a></li>
+<li><a href="PropertyBrochure-macos-apple-silicon.dmg" download><span>Mac — Apple Silicon (M1/M2/M3/M4)</span><small>PropertyBrochure-macos-apple-silicon.dmg</small></a></li>
+<li><a href="PropertyBrochure-macos-intel.dmg" download><span>Mac — Intel</span><small>PropertyBrochure-macos-intel.dmg</small></a></li>
+<li><a href="PropertyBrochure-linux.AppImage" download><span>Linux — AppImage (most systems)</span><small>PropertyBrochure-linux.AppImage</small></a></li>
+<li><a href="PropertyBrochure-linux.deb" download><span>Linux — Debian / Ubuntu (.deb)</span><small>PropertyBrochure-linux.deb</small></a></li>
+<li><a href="PropertyBrochure-android.apk" download><span>Android phone / tablet</span><small>PropertyBrochure-android.apk</small></a></li>
+</ul></section>
+
+<section class="card"><h2>Install notes (plain words)</h2><ul class="notes" style="list-style:disc;padding-left:22px;display:block">
+<li><strong>Windows:</strong> run the setup file. Windows SmartScreen may warn because the installer is unsigned (no paid certificate). If you got the file from a source you trust, choose <em>More info → Run anyway</em>.</li>
+<li><strong>Mac:</strong> open the .dmg and drag the app to Applications. Gatekeeper may block the first open because the app is unsigned/unnotarized: right-click (Control-click) the app → <em>Open</em> → <em>Open</em>, or allow it in System Settings → Privacy &amp; Security.</li>
+<li><strong>Linux AppImage:</strong> make it executable first — right-click → Properties → Permissions → “Allow executing”, or <code>chmod +x PropertyBrochure-linux.AppImage</code> — then double-click. <strong>.deb:</strong> double-click, or <code>sudo apt install ./PropertyBrochure-linux.deb</code>.</li>
+<li><strong>Android:</strong> tap the .apk and allow installing from that source when Android asks. <strong>Important:</strong> this APK is signed with a test key because the original release key is missing, so it will <em>not</em> install over an older copy. Uninstall the old app first (you will set up the server address and sign-in again), then install this one.</li>
+<li><strong>iPhone / iPad:</strong> no App Store download. Start the software on the computer, open its address in <strong>Safari</strong> on the same Wi-Fi, tap <em>Share</em> → <em>Add to Home Screen</em> → <em>Add</em>. It opens full-screen like an app. On a plain <code>http://</code> home-network address it is a Home Screen shortcut: it needs the computer on and the same Wi-Fi, and offline/full install features need the software hosted over HTTPS.</li>
+<li><strong>Phone + computer:</strong> property data, link reading and PDF making happen on the computer. Keep the computer on, phone and computer on the same Wi-Fi (not mobile data, not a guest network), and enter the computer's address in the phone app when asked.</li>
+</ul></section>
+</main>
+<script>
+(function(){
+var ua=navigator.userAgent||"",plat=(navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||"";
+var btn=document.getElementById("primaryBtn"),det=document.getElementById("detected"),note=document.getElementById("primaryNote");
+function set(label,file,msg){det.textContent="Detected: "+label;btn.textContent="Download for "+label;btn.setAttribute("href",file);if(msg)note.innerHTML="<small>"+msg+"</small>";}
+function macChoice(){
+  // Best effort only: browsers do not reliably report Intel vs Apple Silicon.
+  var done=false;
+  function fallback(){if(!done){done=true;set("Mac","PropertyBrochure-macos-apple-silicon.dmg","Most Macs sold since late 2020 are Apple Silicon. If yours is an older Intel Mac, use the Intel download below — browsers cannot always tell the two apart.");}}
+  try{
+    if(navigator.userAgentData&&navigator.userAgentData.getHighEntropyValues){
+      navigator.userAgentData.getHighEntropyValues(["architecture","bitness"]).then(function(v){
+        done=true;
+        if(v&&v.architecture==="arm"){set("Mac (Apple Silicon)","PropertyBrochure-macos-apple-silicon.dmg");}
+        else if(v&&v.architecture==="x86"){set("Mac (Intel)","PropertyBrochure-macos-intel.dmg");}
+        else{done=false;fallback();}
+      }).catch(fallback);
+      setTimeout(fallback,1200);
+    }else fallback();
+  }catch(e){fallback();}
+}
+if(/iPhone|iPad|iPod/i.test(ua)||(plat==="MacIntel"&&navigator.maxTouchPoints>1)){
+  det.textContent="Detected: iPhone / iPad";
+  btn.textContent="See iPhone steps below";btn.removeAttribute("download");btn.setAttribute("href","#");
+  btn.addEventListener("click",function(e){e.preventDefault();window.scrollTo({top:document.body.scrollHeight,behavior:"smooth"});});
+  note.innerHTML="<small>No download for iPhone: in Safari, open the computer's address, tap Share → Add to Home Screen. Full steps in Install notes below.</small>";
+}
+else if(/Android/i.test(ua)){set("Android","PropertyBrochure-android.apk","Uninstall any older copy first — this APK cannot install over it (see notes).");}
+else if(/Win/i.test(plat)||/Windows/i.test(ua)){set("Windows","PropertyBrochure-windows-setup.exe","SmartScreen may warn because the installer is unsigned — see notes.");}
+else if(/Mac/i.test(plat)||/Macintosh/i.test(ua)){macChoice();}
+else if(/Linux|X11/i.test(plat)||/Linux/i.test(ua)){set("Linux (AppImage)","PropertyBrochure-linux.AppImage","Debian/Ubuntu users can use the .deb below instead.");}
+else{det.textContent="Could not detect your device — choose manually below.";}
+})();
+</script></body></html>

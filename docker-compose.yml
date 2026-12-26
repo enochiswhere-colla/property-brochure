@@ -1,0 +1,21 @@
+# Real Estate Brochure Generator local / self-hosted (Mode A). One command: docker compose up --build
+# Then open http://localhost:8000  (phones on same LAN: http://<this-computer-IP>:8000)
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=sqlite:////data/brochure.db
+      - BROCHURE_DATA_DIR=/data
+      - BROCHURE_SECRET=${BROCHURE_SECRET:-}
+      - BROCHURE_ENV=${BROCHURE_ENV:-local}
+    volumes:
+      - brochure-data:/data
+    restart: unless-stopped
+    # Playwright/Chromium PDF+extraction needs headroom; ~1 GB RAM recommended.
+    mem_limit: 2g
+volumes:
+  brochure-data:

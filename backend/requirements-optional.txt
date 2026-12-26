@@ -1,0 +1,5 @@
+# Optional packages. Installed best-effort by start-windows.bat; the app
+# runs without them (Fast photo cleaning + all core features keep working).
+# onnxruntime enables the optional AI photo-clean model (LaMa), whose
+# ~198 MB model file is downloaded once from Settings in the app.
+onnxruntime==1.32.0
