@@ -58,3 +58,9 @@ desktop/src-tauri/binaries/*
 !desktop/src-tauri/binaries/.gitkeep
 data/brochure.pid
 data/.core-imports-ok
+
+# AI models fetched at build time, never committed
+packaging/models/
+desktop/src-tauri/resources/models/
+desktop/src-tauri/resources/chromium/
+desktop/src-tauri/resources/sidecar/

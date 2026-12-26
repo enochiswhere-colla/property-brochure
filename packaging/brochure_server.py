@@ -150,6 +150,10 @@ def main() -> int:
     dist = resource_dir / "frontend" / "dist"
     if (dist / "index.html").exists():
         os.environ["BROCHURE_FRONTEND_DIST"] = str(dist)
+    os.environ["BROCHURE_RESOURCE_DIR"] = str(resource_dir)
+    models = resource_dir / "models"
+    if models.exists():
+        os.environ["BROCHURE_BUNDLED_MODEL_DIR"] = str(models)
     browsers = resource_dir / "browsers"
     if browsers.exists():
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers)

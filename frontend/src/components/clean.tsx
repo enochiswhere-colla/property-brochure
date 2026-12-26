@@ -99,6 +99,9 @@ export function AiCleanCard() {
     } catch (e) { errToast(e); }
   };
   if (q.isLoading) return null;
+  // Models ship inside the installer: when ready there is no
+  // setup/download card at all -- cleaning just works.
+  if (d.model_ready && !busy) return null;
   return (
     <section className="card" aria-label={t('aiCleanTitle')}>
       <h3 className="font-bold mb-1">{t('aiCleanTitle')}</h3>

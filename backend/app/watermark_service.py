@@ -111,8 +111,8 @@ def plain_clean_error(exc: Exception) -> tuple[str, str, str]:
         return ("engine_missing",
                 "Photo cleaning packages are missing on the server, so this "
                 "photo could not be checked. Your original photo is unchanged.",
-                "Restart the app with start-windows.bat so the packages "
-                "install, or run: pip install opencv-python-headless numpy")
+                "Close and reopen the app; if it still fails, "
+                "reinstall it.")
     if isinstance(exc, FileNotFoundError) or "missing on the server" in text:
         return ("file_missing",
                 "This photo file is missing on the server, so it could not "
@@ -131,8 +131,8 @@ def plain_clean_error(exc: Exception) -> tuple[str, str, str]:
     return ("engine_error",
             "Photo cleaning stopped because of a server problem. Your "
             "original photo is unchanged. Try Clean again; if it keeps "
-            "failing, restart the app with start-windows.bat.",
-            "Try Clean again, or restart the app with start-windows.bat.")
+            "failing, close and reopen the app.",
+            "Try Clean again, or close and reopen the app.")
 
 
 def now():
@@ -1565,6 +1565,10 @@ def ai_status(db=None, org_id: str | None = None) -> dict:
             ((st.get("model_expected_size") or 208_044_816)
              + (mg.get("model_expected_size") or 28_079_181)) / (1024 * 1024), 1),
         "runtime_available": bool(st.get("runtime_available")),
+        # Preinstalled inside the installer: no download step for user.
+        "bundled": bool(st.get("bundled") and mg.get("bundled")),
+        "lama_bundled": bool(st.get("bundled")),
+        "migan_bundled": bool(mg.get("bundled")),
         "model_present": bool(st.get("model_present")),
         "setup_status": "idle",
         "setup_progress": 0.0,
@@ -1576,15 +1580,14 @@ def ai_status(db=None, org_id: str | None = None) -> dict:
         out["setup_error"] = ("AI status could not be read on the server. "
                               "Fast cleaning is unaffected.")
     if not out["engine_available"]:
-        out["engine_hint"] = ("Photo-cleaning packages are missing on the "
-                              "server. Restart the app with start-windows.bat "
-                              "so they install, or run: pip install "
-                              "opencv-python-headless numpy")
+        out["engine_hint"] = ("Photo cleaning is not working in this "
+                              "copy of the app. Close and reopen it; if "
+                              "it still fails, reinstall it.")
     elif not out["runtime_available"]:
-        out["runtime_hint"] = ("Optional AI runtime (onnxruntime) is not "
-                               "installed yet. Restart the app with "
-                               "start-windows.bat, or run: pip install "
-                               "onnxruntime==1.32.0. Fast cleaning works now.")
+        out["runtime_hint"] = ("AI cleaning is included with the app "
+                               "but is not working in this copy. Close "
+                               "and reopen it; if it still fails, "
+                               "reinstall it. Fast cleaning works now.")
     if db is not None and org_id:
         job = db.scalar(select(models.Job).where(
             models.Job.org_id == org_id, models.Job.kind == "ai_setup")
@@ -1598,6 +1601,8 @@ def ai_status(db=None, org_id: str | None = None) -> dict:
 
 
 def enqueue_ai_setup(db, user) -> models.Job | None:
+    if ai_status(db, user.org_id).get("model_ready"):
+        return None  # already preinstalled/ready; nothing to download
     for existing in db.scalars(select(models.Job).where(
             models.Job.org_id == user.org_id, models.Job.kind == "ai_setup",
             models.Job.status.in_(("queued", "running")))).all():
@@ -1650,8 +1655,7 @@ def run_ai_setup_job(db, job, progress=None):
                       "runtime_available": bool(st.get("runtime_available"))}
         job.status = "done"; job.progress = 100
         job.message = ("AI model ready." if st.get("ready") else
-                       "Model downloaded. Install the optional onnxruntime "
-                       "package to enable AI cleaning; Fast cleaning works now.")
+                       "Model downloaded. Reinstall the app to enable AI cleaning; Fast cleaning works now.")
         db.commit()
         report(1.0, job.message)
     except Exception as e:

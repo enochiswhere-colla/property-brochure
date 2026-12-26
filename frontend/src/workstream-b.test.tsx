@@ -168,7 +168,7 @@ describe('photo cleaning (watermark) UI', () => {
       clean_error_code: 'engine_missing', clean_error: 'raw server text'};
     const {rerender} = render(<ImageCleanPanel img={failed} lang="en" autoCleanAll
       state={emptyCleanState()} onState={vi.fn()} onImageChange={vi.fn()} />);
-    expect(screen.getByText(/packages are missing on the server/)).toBeTruthy();
+    expect(screen.getByText(/not working in this copy/)).toBeTruthy();
     const noneFound = {...flaggedImg, clean_status: 'none', cleaned_url: undefined,
       clean_error_code: 'none_found', clean_checked: true};
     rerender(<ImageCleanPanel img={noneFound} lang="en" autoCleanAll

@@ -53,6 +53,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(ROOT / "packaging" / "dist-sidecar"))
     ap.add_argument("--browsers-dir", default=os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""))
+    ap.add_argument("--models-dir", default=os.environ.get(
+        "BROCHURE_MODELS_DIR", str(ROOT / "packaging" / "models")))
+    ap.add_argument("--require-models", action="store_true",
+                    help="fail if AI models missing (CI release builds)")
     ap.add_argument("--skip-browsers", action="store_true",
                     help="do not copy Playwright Chromium into resources")
     args = ap.parse_args()
@@ -108,6 +112,23 @@ def main() -> int:
         else:
             print("WARN: no Playwright browsers dir; PDF/link-reading will "
                   "need a browser download on first use.")
+    # Preinstalled watermark AI models (fetched+verified at build time
+    # by packaging/fetch_models.py) ship inside the installer.
+    models_src = Path(args.models_dir)
+    model_files = [models_src / "lama_fp32.onnx",
+                   models_src / "migan_pipeline_v2.onnx"]
+    if all(f.exists() for f in model_files):
+        dest = resources / "models"; dest.mkdir(parents=True, exist_ok=True)
+        for f in model_files:
+            shutil.copy2(f, dest / f.name)
+        print("Bundled AI models:", [f.name for f in model_files],
+              f"({sum(f.stat().st_size for f in model_files)/1e6:.0f} MB)")
+    elif args.require_models:
+        raise SystemExit("ERROR: AI models missing in "
+                         f"{models_src}; run packaging/fetch_models.py first")
+    else:
+        print("WARN: AI models not bundled (run packaging/fetch_models.py); "
+              "watermark AI will need repair download")
     exe = out / ("brochure-server.exe" if sys.platform == "win32" else "brochure-server")
     print(f"Sidecar ready: {exe} ({exe.stat().st_size/1e6:.1f} MB launcher)")
     total = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())

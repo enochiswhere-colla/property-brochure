@@ -355,7 +355,10 @@ def test_ai_status_and_setup_contract(client, org_a, monkeypatch):
     monkeypatch.setattr(wm, "run_ai_setup_job", fake_setup)
     r = client.post("/api/watermark/ai-setup", headers=headers)
     assert r.status_code == 202, r.text
-    assert r.json()["job_id"]
+    # Models preinstalled in installer: setup is a no-op when ready
+    # (job_id None, ready message); otherwise a repair job starts.
+    body = r.json()
+    assert body["job_id"] or body["model_ready"]
 
 
 _MODEL_DIR = Path.home() / "workspace" / "watermark-remover" / "models"
@@ -408,7 +411,7 @@ def test_plain_clean_error_mapping():
         ModuleNotFoundError("No module named 'cv2'"))
     assert code == "engine_missing"
     assert "ModuleNotFoundError" not in plain and "cv2" not in plain
-    assert "start-windows.bat" in fix
+    assert "reopen" in fix and "start-windows" not in fix
     code, plain, _ = wm.plain_clean_error(
         IndexError("invalid index to scalar variable."))
     assert code == "engine_error"

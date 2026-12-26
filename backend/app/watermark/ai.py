@@ -76,8 +76,9 @@ class AiUnavailable(RuntimeError):
 
 
 def default_model_dir() -> Path:
-    # Brochure backend: keep the optional AI model inside the app data dir
-    # (never in git). Env overrides kept for tests / shared model folders.
+    # Download/repair target only. Installed builds ship the models
+    # inside the installer (bundled_model_dir) so no user download
+    # step exists; this data-dir copy is the honest fallback.
     for key in ("BROCHURE_WM_MODEL_DIR", "WATERMARK_REMOVER_MODEL_DIR"):
         env = os.environ.get(key)
         if env:
@@ -85,12 +86,50 @@ def default_model_dir() -> Path:
     data_dir = os.environ.get("BROCHURE_DATA_DIR")
     if data_dir:
         return Path(data_dir) / "models"
-    # backend/app/watermark/ai.py -> backend/data/models
     return Path(__file__).resolve().parents[2] / "data" / "models"
 
 
+def bundled_model_dirs() -> list[Path]:
+    """Folders where the installer preinstalled the AI models."""
+    dirs: list[Path] = []
+    for key in ("BROCHURE_BUNDLED_MODEL_DIR",):
+        env = os.environ.get(key)
+        if env:
+            dirs.append(Path(env))
+    res = os.environ.get("BROCHURE_RESOURCE_DIR")
+    if res:
+        dirs.append(Path(res) / "models")
+    import sys
+    exe_dir = Path(sys.executable).resolve().parent
+    dirs += [exe_dir / "resources" / "models", exe_dir / "models",
+             exe_dir.parent / "resources" / "models",
+             exe_dir.parent / "models"]
+    seen, out = set(), []
+    for d in dirs:
+        if str(d) not in seen:
+            seen.add(str(d)); out.append(d)
+    return out
+
+
+def _resolve_model(name: str, size: int, sha256: str,
+                   model_dir: str | Path | None = None) -> Path:
+    """Bundled (preinstalled) model first, then data-dir copy.
+    An explicit model_dir (tests) is honoured exactly."""
+    if model_dir:
+        return Path(model_dir) / name
+    for d in bundled_model_dirs():
+        cand = d / name
+        if _file_is_valid(cand, size, sha256):
+            return cand
+    return default_model_dir() / name
+
+
+def _is_bundled(path: Path) -> bool:
+    return any(path.parent == d for d in bundled_model_dirs())
+
+
 def model_path(model_dir: str | Path | None = None) -> Path:
-    return (Path(model_dir) if model_dir else default_model_dir()) / MODEL_NAME
+    return _resolve_model(MODEL_NAME, MODEL_SIZE, MODEL_SHA256, model_dir)
 
 
 def _sha256(path: Path) -> str:
@@ -144,6 +183,7 @@ def ai_status(model_dir: str | Path | None = None) -> dict:
         "model_size": size,
         "model_expected_size": MODEL_SIZE,
         "ready": runtime_available() and valid,
+        "bundled": _is_bundled(path),
         "model_url": MODEL_URL,
     }
 
@@ -159,9 +199,11 @@ def ensure_model(
         return path
     if not download:
         raise AiUnavailable(
-            "AI model is not downloaded yet. Open Settings in the app and use "
-            "\"Download AI model\" (one-time, about 198 MB). Fast cleaning works without it."
+            "AI cleaning is included with the app but its model file is "
+            "missing or damaged. Reinstall or repair the app; Fast "
+            "cleaning works meanwhile."
         )
+    path = (Path(model_dir) if model_dir else default_model_dir()) / MODEL_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".onnx.part")
     req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "watermark-remover/1.1"})
@@ -197,7 +239,8 @@ def _file_is_valid(path: Path, size: int, sha256: str) -> bool:
 
 
 def migan_model_path(model_dir: str | Path | None = None) -> Path:
-    return (Path(model_dir) if model_dir else default_model_dir()) / MIGAN_MODEL_NAME
+    return _resolve_model(MIGAN_MODEL_NAME, MIGAN_MODEL_SIZE,
+                          MIGAN_MODEL_SHA256, model_dir)
 
 
 def migan_is_valid(path: Path) -> bool:
@@ -238,8 +281,11 @@ def ensure_migan_model(
         return path
     if not download:
         raise AiUnavailable(
-            "MI-GAN model is not downloaded yet. Download the AI models in Settings, or use Fast cleaning."
+            "AI cleaning is included with the app but its model file is "
+            "missing or damaged. Reinstall or repair the app; Fast "
+            "cleaning works meanwhile."
         )
+    path = (Path(model_dir) if model_dir else default_model_dir()) / MIGAN_MODEL_NAME
     return _download_verified(MIGAN_MODEL_URL, path, MIGAN_MODEL_SIZE, MIGAN_MODEL_SHA256, progress)
 
 
@@ -256,6 +302,7 @@ def migan_status(model_dir: str | Path | None = None) -> dict:
         "model_size": size,
         "model_expected_size": MIGAN_MODEL_SIZE,
         "ready": runtime_available() and valid,
+        "bundled": _is_bundled(path),
         "model_url": MIGAN_MODEL_URL,
     }
 
@@ -268,6 +315,7 @@ def engines_status(model_dir: str | Path | None = None) -> dict:
         "lama": lama,
         "migan": migan,
         "ready": bool(lama.get("ready") or migan.get("ready")),
+        "bundled": bool(lama.get("bundled") and migan.get("bundled")),
         "runtime_available": runtime_available(),
     }
 
@@ -283,9 +331,9 @@ class LamaInpainter:
             import onnxruntime as ort
         except Exception as exc:
             raise AiUnavailable(
-                "AI runtime (onnxruntime) is not installed on the server yet. "
-                "Restart the app with start-windows.bat so the optional AI package installs, "
-                "or install it with: pip install onnxruntime==1.32.0. Fast cleaning works without it."
+                "AI cleaning is included with the app but is not working "
+                "in this copy. Close and reopen the app; if it still "
+                "fails, reinstall it. Fast cleaning works meanwhile."
             ) from exc
         path = ensure_model(model_dir=model_dir, download=download)
         opts = ort.SessionOptions()

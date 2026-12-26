@@ -57,7 +57,8 @@
       "../../frontend/dist": "frontend/dist",
       "../../templates": "templates",
       "resources/chromium": "browsers",
-      "resources/sidecar": "sidecar"
+      "resources/sidecar": "sidecar",
+      "resources/models": "models"
     },
     "shortDescription": "Create professional property brochures from a listing link",
     "targets": [

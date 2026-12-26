@@ -1866,7 +1866,9 @@ def watermark_ai_setup(db: Session = Depends(get_db), user=Depends(current_user)
     db.commit()
     out = wm.ai_status(db, user.org_id)
     out["job_id"] = job.id if job else out.get("setup_job_id")
-    out["message"] = ("AI model download started (one-time, about 225 MB). "
+    out["message"] = ("AI cleaning is already included and ready."
+                      if out.get("model_ready") else
+                      "AI model repair download started. "
                       "Fast cleaning keeps working meanwhile.")
     return out
 
@@ -1886,7 +1888,7 @@ async def old_logo_upload(file: UploadFile = File(...),
     if not wm.engine_available():
         err(503, "Photo-cleaning packages are missing on the server, so the "
                  "logo cannot be read yet.", "engine_missing",
-            "Restart the app with start-windows.bat so the packages install, "
+            "Close and reopen the app, "
             "then upload the logo again.")
     try:
         from .watermark import logo_template as lt
@@ -1947,7 +1949,7 @@ async def old_logo_extract(file: UploadFile | None = File(None),
     if not wm.engine_available():
         err(503, "Photo-cleaning packages are missing on the server, so the "
                  "logo cannot be taken from a photo yet.", "engine_missing",
-            "Restart the app with start-windows.bat so the packages install, "
+            "Close and reopen the app, "
             "then try again.")
     from .watermark import logo_template as lt
     if file is not None:
@@ -2055,8 +2057,8 @@ async def replace_original(image_id: str, request: Request,
     if not wm.engine_available():
         err(503, "Photo packages are missing on the server, so the "
                  "replacement cannot be checked yet.", "engine_missing",
-            "Restart the app with start-windows.bat so the packages "
-            "install, then try again.")
+            "Close and reopen the app, then try again. If it still "
+            "fails, reinstall the app.")
     import cv2 as _cv2
     import numpy as _np
     if file is not None:
@@ -2240,8 +2242,8 @@ async def taught_mark_add(file: UploadFile = File(...),
     if not wm.engine_available():
         err(503, "Photo packages are missing on the server, so the mark "
                  "cannot be read yet.", "engine_missing",
-            "Restart the app with start-windows.bat so the packages "
-            "install, then try again.")
+            "Close and reopen the app, then try again. If it still "
+            "fails, reinstall the app.")
     try:
         from .watermark import logo_template as lt
         template = lt.load_logo(data)
