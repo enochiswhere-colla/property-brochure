@@ -113,6 +113,30 @@ export function classifyErrorCode(code: string, message = ''): ExtractionStatus 
 export function failureMeta(error: any, method: string, url = ''): ExtractionMeta {
   const code = String(error?.code || (error?.status ? `http_${error.status}` : ''));
   const message = String(error?.message || error || '');
+  // Backend failures carry extraction metadata (site/adapter/status/missing/
+  // warnings) on the error body and on failed jobs — keep it, so the failure
+  // panel shows what the server actually found instead of a generic guess.
+  const meta = (error?.extraction && typeof error.extraction === 'object')
+    ? error.extraction : null;
+  if (meta) {
+    const normalized = normalizeExtraction({extraction: meta}, method);
+    const status = FAILURE_STATUSES.includes(normalized.status)
+      ? normalized.status
+      : classifyErrorCode(String(meta.error_code || code),
+          String(meta.error_message || message));
+    const detail = String(meta.error_message || message);
+    return {
+      ...normalized,
+      site: normalized.site || hostnameOf(url),
+      method: normalized.method || method,
+      status,
+      missing: Array.isArray(meta.missing) ? normalized.missing
+        : [...EXPECTED_FIELDS],
+      error_code: String(meta.error_code || code),
+      error_message: [detail, error?.fix && !detail.includes(error.fix)
+        ? error.fix : ''].filter(Boolean).join(' '),
+    };
+  }
   return {
     site: hostnameOf(url), adapter: '', method,
     status: classifyErrorCode(code, message),
@@ -120,6 +144,58 @@ export function failureMeta(error: any, method: string, url = ''): ExtractionMet
     conflicts: [], error_code: code,
     error_message: [message, error?.fix].filter(Boolean).join(' '), warnings: [],
   };
+}
+
+// --- Manual entry -----------------------------------------------------------
+// Price accepts plain numbers and the way people here actually write them:
+// "2.5 crore", "85 lakh" (also crores/lacs and the Urdu words). Anything
+// else is rejected with a clear inline message, never silently sent.
+const PRICE_MULTIPLIERS: Record<string, number> = {
+  crore: 1e7, crores: 1e7, 'کروڑ': 1e7,
+  lakh: 1e5, lakhs: 1e5, lac: 1e5, lacs: 1e5, 'لاکھ': 1e5,
+};
+export const MANUAL_PRICE_MAX = 1e15;
+export const MANUAL_AREA_MAX = 1e9;
+export const MANUAL_COUNT_MAX = 1000;
+
+export function parseManualPrice(input: unknown): number | null {
+  const text = String(input ?? '').trim().replace(/,/g, '');
+  if (!text) return null;
+  const m = text.match(/^(\d+(?:\.\d+)?)\s*([a-zA-Z\u0600-\u06FF]+)?$/);
+  if (!m) return null;
+  const mult = m[2] ? PRICE_MULTIPLIERS[m[2].toLowerCase()] : 1;
+  if (!mult) return null;
+  const value = Number(m[1]) * mult;
+  return Number.isFinite(value) && value > 0 && value <= MANUAL_PRICE_MAX
+    ? value : null;
+}
+
+/** Positive decimal (area / covered area), commas allowed. Null if invalid. */
+export function parseManualPositive(input: unknown): number | null {
+  const text = String(input ?? '').trim().replace(/,/g, '');
+  if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isFinite(value) && value > 0 && value <= MANUAL_AREA_MAX
+    ? value : null;
+}
+
+/** Non-negative whole number (rooms, floors, parking). Null if invalid. */
+export function parseManualCount(input: unknown): number | null {
+  const text = String(input ?? '').trim();
+  if (!/^\d+$/.test(text)) return null;
+  const value = Number(text);
+  return value <= MANUAL_COUNT_MAX ? value : null;
+}
+
+/** Features/amenities/nearby typed by hand: one per line or comma separated. */
+export function splitManualList(input: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of String(input ?? '').split(/[\n,]+/)) {
+    const v = part.trim();
+    if (v && !seen.has(v.toLowerCase())) { seen.add(v.toLowerCase()); out.push(v); }
+  }
+  return out.slice(0, 50);
 }
 
 // --- Browser-assisted capture ---------------------------------------------
@@ -172,18 +248,74 @@ export const captureRequest = (c: Capture) => ({
  * opened (a legitimate visit), one click: expands Read-More sections,
  * scrolls so lazy photos load, collects the rendered page + photo links
  * + photo bytes the browser can read, then hands it to the app tab via
- * postMessage. The app (signed in) imports it with its own token — no
+ * postMessage. The app (signed in) imports it with its own session — no
  * credentials are embedded, prompted for, or stored on the listing site.
  * The handoff is acknowledged: the bookmarklet re-posts until the app
  * tab confirms receipt (a slow-loading app tab must not lose the
  * capture behind a false success message); only when no ack arrives
  * does a capture JSON file download as fallback.
+ *
+ * Real-PC failure this ordering fixes (Edge, Zameen, "nothing is
+ * happening"): the old code showed no feedback at all until the very
+ * end and called window.open only after expand + scroll + up to 30
+ * sequential, untimed image fetches. By then the click's user gesture
+ * had expired, so Edge's popup blocker silently returned null; one
+ * hanging image fetch also stalled it forever with no message. Now,
+ * synchronously in the click, before any await: a visible progress
+ * banner appears on the listing page and the app tab is opened while
+ * the gesture is still valid. Every later stage updates the banner,
+ * image fetches are timed and batched, and any handoff failure ends
+ * in a red banner plus an automatic capture-file download and a
+ * clickable download link in the banner (in case the automatic
+ * download is blocked too). It is never silent.
  */
-export function buildBookmarkletCode(appOrigin: string): string {
+export type BookmarkletLabels = {
+  working: string; openingApp: string; popupBlocked: string;
+  collecting: string; sending: string; sent: string;
+  downloadReady: string; downloadBtn: string; failed: string;
+  close: string; already: string;
+};
+
+const BOOKMARKLET_LABELS_EN: BookmarkletLabels = {
+  working: 'Brochures: working — do not close this tab…',
+  openingApp: 'Brochures: app tab opened. Collecting this listing — keep this tab open…',
+  popupBlocked: 'Brochures: Edge blocked the app tab (pop-up blocker). Still collecting — a capture file will download at the end; upload it in the app. To fix: allow pop-ups for this site in Edge settings.',
+  collecting: 'Brochures: collecting details and photos…',
+  sending: 'Brochures: sending to the app tab…',
+  sent: 'Listing sent to the app. Switch to the app tab and check the details — everything was collected automatically.',
+  downloadReady: 'The app tab did not confirm receipt (pop-up blocked, or the app needs sign-in). Capture file downloaded: listing-capture.json — if no download started, click the download link here. Then open the app, go to Create Brochure, choose the capture tab, and upload that file.',
+  downloadBtn: 'Download listing-capture.json',
+  failed: 'Could not send this page to the app.',
+  close: 'Close',
+  already: 'Brochures: already working — please wait…',
+};
+
+export function buildBookmarkletCode(
+    appOrigin: string, labels?: Partial<BookmarkletLabels>): string {
   const origin = JSON.stringify(String(appOrigin || '').replace(/\/$/, ''));
-  const body = `(async()=>{try{
+  const labelJson = JSON.stringify({...BOOKMARKLET_LABELS_EN, ...(labels || {})});
+  const body = `(()=>{var L=${labelJson};
+var old=document.getElementById('brochure-capture-banner');
+if(old){if(old.firstChild)old.firstChild.textContent=L.already;return;}
+var banner=document.createElement('div');banner.id='brochure-capture-banner';
+banner.setAttribute('role','status');
+banner.style.cssText='position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1c1917;color:#fff7ed;font:600 16px/1.45 system-ui,Arial,sans-serif;padding:14px 48px 14px 16px;box-shadow:0 4px 24px rgba(0,0,0,.45)';
+var msg=document.createElement('span');msg.textContent=L.working;banner.appendChild(msg);
+var closeBtn=document.createElement('button');closeBtn.type='button';closeBtn.textContent='\\u00d7';
+closeBtn.setAttribute('aria-label',L.close);
+closeBtn.style.cssText='position:absolute;top:6px;right:10px;background:transparent;border:0;color:inherit;font-size:24px;cursor:pointer;line-height:1';
+closeBtn.onclick=function(){if(banner._url)URL.revokeObjectURL(banner._url);banner.remove();};
+banner.appendChild(closeBtn);
+(document.body||document.documentElement).appendChild(banner);
+var say=function(text,bg){msg.textContent=text;if(bg)banner.style.background=bg;};
+var appWin=null;
+try{appWin=window.open(${origin}+'/create?mode=bookmarklet','brochureCapture');}catch(e){appWin=null;}
+if(appWin){say(L.openingApp);try{window.focus();}catch(e){}}
+else{say(L.popupBlocked,'#7f1d1d');}
+var payload=null;
+var run=async function(){try{
 var wait=function(ms){return new Promise(function(r){setTimeout(r,ms)})};
-var wanted=/^(read more|show more|see more|view more|load more|more details|show all|view all|expand|مزید|مزید دیکھیں|اور دیکھیں)\b/i;
+var wanted=/^(read more|show more|see more|view more|load more|more details|show all|view all|expand|مزید|مزید دیکھیں|اور دیکھیں)\\b/i;
 for(var round=0;round<3;round++){var clicked=0;
 document.querySelectorAll('summary,button,[aria-expanded="false"]').forEach(function(el){
 if(clicked>=25)return;var txt=(el.innerText||el.textContent||'').trim();
@@ -191,48 +323,62 @@ if(!txt||txt.length>40||!wanted.test(txt))return;
 if(el.tagName==='BUTTON'&&(el.type==='submit'||el.closest('form')))return;if(el.getAttribute&&el.getAttribute('href'))return;
 try{el.click();clicked++}catch(e){}});
 document.querySelectorAll('details:not([open])').forEach(function(d){d.open=true;clicked++});
-if(!clicked)break;await wait(900);}
+if(!clicked)break;await wait(700);}
 var H=document.body?document.body.scrollHeight:0;
-for(var y=0;y<H&&y<12000;y+=800){window.scrollTo(0,y);await wait(350);}
-window.scrollTo(0,0);await wait(600);
+for(var y=0;y<H&&y<12000;y+=1000){window.scrollTo(0,y);await wait(250);}
+window.scrollTo(0,0);await wait(400);
+say(L.collecting);
 var imgs=[],seen={};
 var add=function(u){if(u&&/^https?:/.test(u)&&!seen[u]){seen[u]=1;imgs.push(u)}};
 document.querySelectorAll('img,source').forEach(function(i){
 add(i.currentSrc);add(i.src);
 ['data-src','data-large','data-full','data-zoom','data-original','data-lazy-src'].forEach(function(a){add(i.getAttribute&&i.getAttribute(a))});
 var ss=i.getAttribute&&i.getAttribute('srcset');
-if(ss)ss.split(',').forEach(function(p){add(p.trim().split(/\s+/)[0])});});
+if(ss)ss.split(',').forEach(function(p){add(p.trim().split(/\\s+/)[0])});});
 var og=document.querySelector('meta[property="og:image"]');
 if(og&&og.content)add(og.content);
-var imageData=[],total=0;
-for(var k=0;k<imgs.length&&imageData.length<30;k++){
-try{var r=await fetch(imgs[k],{credentials:'omit'});if(!r.ok)continue;
-var b=await r.blob();if(!b.type||b.type.indexOf('image/')!==0||b.size>3000000||total+b.size>25000000)continue;
+var imageData=[],total=0,deadline=Date.now()+30000;
+for(var k=0;k<imgs.length&&imageData.length<30&&Date.now()<deadline;k+=6){
+await Promise.all(imgs.slice(k,k+6).map(async function(u){
+try{var ctl=('AbortController' in window)?new AbortController():null;
+var timer=ctl?setTimeout(function(){ctl.abort();},4000):0;
+var r=await fetch(u,{credentials:'omit',signal:ctl?ctl.signal:undefined});
+if(!r.ok){if(timer)clearTimeout(timer);return;}
+var b=await r.blob();if(timer)clearTimeout(timer);
+if(!b.type||b.type.indexOf('image/')!==0||b.size>3000000||total+b.size>25000000)return;
 total+=b.size;
 var dataUrl=await new Promise(function(res){var fr=new FileReader();fr.onload=function(){res(fr.result)};fr.onerror=function(){res('')};fr.readAsDataURL(b)});
-if(dataUrl)imageData.push(dataUrl);}catch(e){}}
-var payload={source_url:location.href,title:document.title||'',
-text:(document.body?document.body.innerText:'').slice(0,300000),
+if(dataUrl&&imageData.length<30)imageData.push(dataUrl);}catch(e){}}));}
+payload={source_url:location.href,title:document.title||'',
+text:((document.body&&document.body.innerText)||'').slice(0,300000),
 html:document.documentElement.outerHTML.slice(0,1800000),
 image_urls:imgs.slice(0,60),image_data:imageData,captured_at:new Date().toISOString()};
 var captureId='cap-'+Date.now()+'-'+Math.random().toString(36).slice(2,10);
 payload.capture_id=captureId;
-var appWin=window.open(${origin}+'/create?mode=bookmarklet','brochureCapture');
 var acked=false;
 var onAck=function(e){if(e.origin===${origin}&&e.data&&e.data.type==='brochure-capture-ack'&&e.data.id===captureId)acked=true;};
 window.addEventListener('message',onAck);
-if(appWin){for(var t=0;t<40&&!acked;t++){
+if(appWin&&!appWin.closed){say(L.sending);
+for(var t=0;t<40&&!acked;t++){
 try{appWin.postMessage({type:'brochure-capture',id:captureId,payload:payload},${origin})}catch(e){}
 await wait(500);}}
 window.removeEventListener('message',onAck);
 var sent=acked;
-if(sent){alert('Listing sent to the app. Switch to the app tab and check the details — everything was collected automatically.');return;}
-var blob=new Blob([JSON.stringify(payload)],{type:'application/json'});
-var a=document.createElement('a');a.href=URL.createObjectURL(blob);
-a.download='listing-capture.json';document.body.appendChild(a);a.click();a.remove();
-setTimeout(function(){URL.revokeObjectURL(a.href)},4000);
-alert('Capture file downloaded: listing-capture.json\n\nNow open the app, go to Create Brochure, choose the capture tab, and upload that file. Nothing was bypassed and no login details were stored on this site.');
-}catch(e){alert('Could not capture this page: '+e+'\n\nAlternative: save the page (Ctrl+S) and upload it in the app instead.')}})()`;
+if(sent){say(L.sent,'#14532d');try{appWin.focus();}catch(e){}return;}
+downloadCapture(L.downloadReady);
+}catch(e){if(payload){downloadCapture(L.failed+' '+e);}
+else{say(L.failed+' '+e,'#7f1d1d');banner.setAttribute('role','alert');}}};
+function downloadCapture(reason){
+try{var blob=new Blob([JSON.stringify(payload)],{type:'application/json'});
+var url=URL.createObjectURL(blob);banner._url=url;
+var a=document.createElement('a');a.href=url;a.download='listing-capture.json';
+a.textContent=L.downloadBtn;
+a.style.cssText='display:inline-block;margin-inline-start:12px;color:#fff;background:#b45309;padding:6px 14px;border-radius:8px;text-decoration:underline';
+banner.appendChild(a);
+say(reason,'#7f1d1d');banner.setAttribute('role','alert');
+try{a.click();}catch(e){}
+}catch(e2){say(reason+' '+L.failed+' '+e2,'#7f1d1d');banner.setAttribute('role','alert');}}
+run();})()`;
   return 'javascript:' + encodeURIComponent(body).replace(/'/g, '%27');
 }
 

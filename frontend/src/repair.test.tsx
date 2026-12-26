@@ -199,7 +199,83 @@ describe('bookmarklet code generation', () => {
       .toContain('javascript:');
     expect(screen.getAllByText(/bookmarks bar/).length).toBeGreaterThan(0);
     expect(screen.getByText(/never stores your app login/)).toBeInTheDocument();
+    expect(screen.getByText(/delete the old/)).toBeInTheDocument();
+    expect(screen.getByText(/no banner at all/)).toBeInTheDocument();
   });
+  it('shows a banner and opens the app tab synchronously, before any await (popup-blocker fix)', () => {
+    // Regression: window.open used to run only after expand/scroll/image
+    // fetches, so Edge silently blocked it and nothing visibly happened.
+    expect(decoded).toContain('brochure-capture-banner');
+    expect(decoded.indexOf('appendChild(banner)')).toBeLessThan(decoded.indexOf('await'));
+    expect(decoded.indexOf('window.open')).toBeLessThan(decoded.indexOf('await'));
+    expect(decoded).toContain('pop-up blocker');
+    expect(decoded).toContain("say(L.popupBlocked,'#7f1d1d')");
+    // Image fetches are timed/batched so one hanging photo cannot stall it.
+    expect(decoded).toContain('AbortController');
+    expect(decoded).toContain('ctl.abort()');
+    // Failure is never silent: red alert banner + automatic download +
+    // a clickable download link in the banner if that is blocked too.
+    expect(decoded).toContain("a.download='listing-capture.json'");
+    expect(decoded).toContain('banner.appendChild(a)');
+    expect(decoded).toContain("banner.setAttribute('role','alert')");
+    expect(decoded).toContain('downloadCapture(L.downloadReady)');
+    // Regex escapes survive the template literal (old code emitted a
+    // backspace char and plain "s", so Read-More
+    // expansion never matched).
+    expect(decoded).toContain(String.raw`)\b/i`);
+    expect(decoded).toContain(String.raw`/\s+/`);
+  });
+  it('embeds caller labels (Urdu banner) and panel passes the chosen language', () => {
+    const ur = decodeURIComponent(buildBookmarkletCode('https://app.example.com',
+      {working: 'کام جاری ہے'}).replace(/^javascript:/, ''));
+    expect(ur).toContain('کام جاری ہے');
+    applyLang('ur');
+    render(<BookmarkletPanel onImport={vi.fn()} appOrigin="https://app.example.com" />);
+    const drag = screen.getByText('صفحہ بروشرز کو بھیجیں') as HTMLAnchorElement;
+    expect(decodeURIComponent(drag.getAttribute('href') || '')).toContain('کام جاری ہے');
+    expect(screen.getByText(/پرانا/)).toBeInTheDocument();
+  });
+  it('runs in a page: banner at once, popup blocked -> red banner + download link', async () => {
+    document.body.innerHTML = '<h1>House</h1><p>5 marla</p>';
+    const openMock = vi.fn(() => null);
+    vi.stubGlobal('open', openMock);
+    (window as any).scrollTo = vi.fn();
+    (URL as any).createObjectURL = vi.fn(() => 'blob:capture');
+    (URL as any).revokeObjectURL = vi.fn();
+    new Function(decoded)();
+    // Synchronous feedback, before any collection finishes.
+    const banner = document.getElementById('brochure-capture-banner');
+    expect(banner).not.toBeNull();
+    expect(banner?.textContent).toContain('pop-up blocker');
+    expect(openMock).toHaveBeenCalledWith(
+      'https://app.example.com/create?mode=bookmarklet', 'brochureCapture');
+    const link = await waitFor(() => {
+      const a = banner?.querySelector('a[download="listing-capture.json"]');
+      expect(a).not.toBeNull(); return a as HTMLAnchorElement;
+    }, {timeout: 8000});
+    expect(link.textContent).toContain('Download listing-capture.json');
+    expect(banner?.getAttribute('role')).toBe('alert');
+    expect(banner?.textContent).toContain('did not confirm receipt');
+    document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+  }, 15000);
+  it('runs in a page: app ack -> sent banner, no file download', async () => {
+    document.body.innerHTML = '<h1>House</h1><p>5 marla</p>';
+    const appWin: any = {closed: false, focus: vi.fn(),
+      postMessage: (msg: any) => window.dispatchEvent(new MessageEvent('message', {
+        data: {type: 'brochure-capture-ack', id: msg.id},
+        origin: 'https://app.example.com'}))};
+    vi.stubGlobal('open', vi.fn(() => appWin));
+    (window as any).scrollTo = vi.fn();
+    new Function(decoded)();
+    const banner = document.getElementById('brochure-capture-banner');
+    expect(banner?.textContent).toContain('app tab opened');
+    await waitFor(() => expect(banner?.textContent)
+      .toContain('Listing sent to the app'), {timeout: 5000});
+    expect(banner?.querySelector('a[download]')).toBeNull();
+    document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+  }, 15000);
 });
 
 describe('capture import', () => {

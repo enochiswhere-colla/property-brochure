@@ -2660,6 +2660,149 @@ def _tesseract_cli(img) -> str:
     return ""
 
 
+def _parse_screenshot_text(text: str, source_url: str = "") -> dict:
+    """Parse ONE screenshot's OCR text into fields/lists. Never invents:
+    only values the rule parser actually found in this text appear."""
+    parsed = rule_parser.parse_text(text, "screenshot_ocr", source_url or "")
+    fields = dict(parsed["fields"])
+    for f in fields.values():
+        f["source"] = "screenshot_ocr"
+    title = rule_parser.title_from_paste(text)
+    if title and "title" not in fields:
+        fields["title"] = field(title, "screenshot_ocr", source_url or "", 0.6)
+    clean = rule_parser.description_from_paste(text)
+    if clean:
+        fields["description_clean"] = field(clean[:8000], "screenshot_ocr",
+                                            source_url or "", 0.65)
+    return {"fields": fields, "features": parsed["features"],
+            "amenities": parsed.get("amenities") or [],
+            "nearby": parsed.get("nearby") or [],
+            "extra_specs": parsed.get("extra_specs") or [],
+            "warnings": list(parsed.get("warnings") or []),
+            "previous_branding": rule_parser.detect_branding(text)}
+
+
+# Description fields merge by "longest wins" (scrolling screenshots repeat
+# the same description, sometimes cut off); every other field merges by
+# "first non-empty wins" so screenshot order is the user's priority order.
+_LONGEST_WINS_FIELDS = ("description_clean",)
+
+
+def merge_screenshot_fields(field_sets: list[dict]) -> tuple[dict, dict]:
+    """Merge per-screenshot field dicts. Returns (fields, candidates).
+
+    First non-empty value wins, except description_clean where the longest
+    non-empty description wins. Later differing values are recorded as
+    candidates so _finalize can flag honest conflicts for Check details —
+    they never silently overwrite the first value, and nothing is invented.
+    """
+    fields: dict = {}
+    candidates: dict = {}
+    for field_set in field_sets:
+        for name, f in (field_set or {}).items():
+            if not isinstance(f, dict):
+                continue
+            value = f.get("value")
+            if value in (None, "") or (isinstance(value, str) and not value.strip()):
+                continue
+            candidates.setdefault(name, []).append(value)
+            if name in _LONGEST_WINS_FIELDS:
+                current = (fields.get(name) or {}).get("value") or ""
+                if len(str(value)) > len(str(current)):
+                    fields[name] = f
+            elif name not in fields:
+                fields[name] = f
+        # Area conflicts compare like with like (sq ft), so "10 marla" in
+        # one screenshot and "5445 sq ft" in another is not a false alarm.
+        area = (field_set or {}).get("area_value") or {}
+        unit = ((field_set or {}).get("area_unit") or {}).get("value")
+        if area.get("value") not in (None, "") and unit:
+            sqft = convert_area(area["value"], str(unit).lower(), "sqft")
+            if sqft:
+                candidates.setdefault("area_value_sqft", []).append(sqft)
+    return fields, candidates
+
+
+def _union_preserving_order(lists) -> list:
+    out, seen = [], set()
+    for items in lists:
+        for item in items or []:
+            key = str(item).strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(item)
+    return out
+
+
+def extract_from_screenshots(ocr_texts: list[str],
+                             source_url: str = "") -> dict:
+    """Several screenshots of ONE listing -> one merged property result.
+
+    Everything rarely fits in one screenshot, so the user scrolls and
+    captures more. Each screenshot's on-device OCR text is parsed on its
+    own, then merged: first non-empty field wins, longest description
+    wins, feature/amenity/nearby lists union, differing later values are
+    flagged as conflicts (never silently used, never invented). A
+    screenshot that alone holds no details (e.g. only description prose)
+    still contributes what it has; the import only fails when NO
+    screenshot yielded any listing detail at all.
+    """
+    texts = [t.strip() for t in (ocr_texts or [])
+             if isinstance(t, str) and t.strip()]
+    if not texts:
+        raise FetchError(
+            "No words could be read from those screenshots.",
+            "Try clearer screenshots of the listing details, or paste the text.",
+            code="ocr_empty", status="failed")
+    parts = [_parse_screenshot_text(t, source_url) for t in texts]
+    fields, candidates = merge_screenshot_fields([p["fields"] for p in parts])
+    detail_fields = {k: v for k, v in fields.items()
+                     if k not in ("description_clean", "description_original")}
+    if not detail_fields and len("\n".join(texts)) < 80:
+        raise FetchError(
+            "No listing details could be read from those screenshots.",
+            "Try clearer screenshots of the listing details, or paste the text.",
+            code="ocr_empty", status="failed")
+    # The original wording of every screenshot is kept as the source record
+    # (never printed); only the clean description follows longest-wins.
+    fields["description_original"] = field(
+        "\n\n".join(texts)[:24000], "screenshot_ocr", source_url or "", 0.7)
+    extra_specs, seen_specs = [], set()
+    for part in parts:
+        for spec in part["extra_specs"]:
+            key = (str(spec.get("label", "")).lower(),
+                   str(spec.get("value", "")).lower())
+            if key not in seen_specs:
+                seen_specs.add(key)
+                extra_specs.append(spec)
+    branding: dict = {}
+    for part in parts:
+        for key, values in (part["previous_branding"] or {}).items():
+            if isinstance(values, list):
+                branding[key] = _union_preserving_order(
+                    [branding.get(key) or [], values])
+            elif values and not branding.get(key):
+                branding[key] = values
+    site, adapter, _ = site_for_url(source_url or "")
+    result = {"fields": fields,
+              "features": _union_preserving_order([p["features"] for p in parts]),
+              "amenities": _union_preserving_order([p["amenities"] for p in parts]),
+              "nearby": _union_preserving_order([p["nearby"] for p in parts]),
+              "extra_specs": extra_specs,
+              "warnings": _union_preserving_order(
+                  [p["warnings"] for p in parts]) + [
+                  f"Details were read from {len(texts)} screenshot(s) by OCR "
+                  "— please check every value against the listing before "
+                  "using it."],
+              "conflicts": [], "images": [],
+              "previous_branding": branding,
+              "adapter": adapter, "adapter_version": ADAPTER_VERSION,
+              "completeness": rule_parser.completeness(fields),
+              "raw_text": "\n\n".join(texts)[:30000],
+              "_candidates": candidates, "_priorities": {}}
+    return _finalize(result, "screenshot_ocr", source_url or "")
+
+
 def extract_from_screenshot(data: bytes, ocr_text: str | None = None,
                             source_url: str = "") -> dict:
     """Screenshot -> property result. ``ocr_text`` may be supplied by an
@@ -2669,31 +2812,23 @@ def extract_from_screenshot(data: bytes, ocr_text: str | None = None,
     text = (ocr_text or "").strip()
     if not text:
         text = ocr_image_bytes(data)
-    parsed = rule_parser.parse_text(text, "screenshot_ocr", source_url or "")
-    fields = dict(parsed["fields"])
-    for f in fields.values():
-        f["source"] = "screenshot_ocr"
-    title = rule_parser.title_from_paste(text)
-    if title and "title" not in fields:
-        fields["title"] = field(title, "screenshot_ocr", source_url or "", 0.6)
-    if not fields:
+    part = _parse_screenshot_text(text, source_url)
+    fields = part["fields"]
+    if not {k for k in fields if k != "description_clean"}:
         raise FetchError("No listing details could be read from that screenshot.",
                          "Try a clearer screenshot of the listing details, or paste the text.",
                          code="ocr_empty", status="failed")
     fields["description_original"] = field(text[:8000], "screenshot_ocr", source_url or "", 0.7)
-    clean = rule_parser.description_from_paste(text)
-    if clean:
-        fields["description_clean"] = field(clean[:8000], "screenshot_ocr", source_url or "", 0.65)
     site, adapter, _ = site_for_url(source_url or "")
-    result = {"fields": fields, "features": parsed["features"],
-              "amenities": parsed.get("amenities") or [],
-              "nearby": parsed.get("nearby") or [],
-              "extra_specs": parsed.get("extra_specs") or [],
-              "warnings": list(parsed.get("warnings") or []) + [
+    result = {"fields": fields, "features": part["features"],
+              "amenities": part["amenities"],
+              "nearby": part["nearby"],
+              "extra_specs": part["extra_specs"],
+              "warnings": list(part["warnings"]) + [
                   "Details were read from a screenshot by OCR — please check "
                   "every value against the listing before using it."],
               "conflicts": [], "images": [],
-              "previous_branding": rule_parser.detect_branding(text),
+              "previous_branding": part["previous_branding"],
               "adapter": adapter, "adapter_version": ADAPTER_VERSION,
               "completeness": rule_parser.completeness(fields),
               "raw_text": text[:30000], "_candidates": {}, "_priorities": {}}

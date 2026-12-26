@@ -23,6 +23,7 @@ const METHOD_KEY: Record<string, string> = {
   upload: 'methodUpload',
   upload_html: 'methodUpload', saved_html: 'methodUpload', manual: 'methodManual',
   capture: 'methodCapture', bookmarklet: 'methodBookmarklet',
+  screenshot_ocr: 'methodScreenshotOcr', screenshot: 'methodScreenshotOcr',
   bookmarklet_capture: 'methodBookmarklet',
 };
 export const FIELD_LABEL_KEY: Record<string, string> = {
@@ -186,7 +187,22 @@ export function BookmarkletPanel({onImport, busy = false, appOrigin}: {
 }) {
   const {t} = useTranslation();
   const toast = useStore((s) => s.toast);
-  const code = buildBookmarkletCode(appOrigin || window.location.origin);
+  // Banner labels ride inside the bookmarklet in the language chosen
+  // here, so the listing page speaks the user's language too. Changing
+  // language means re-dragging the bookmark (old copies keep old code).
+  const code = buildBookmarkletCode(appOrigin || window.location.origin, {
+    working: t('bookmarkletBannerWorking'),
+    openingApp: t('bookmarkletBannerOpening'),
+    popupBlocked: t('bookmarkletBannerPopupBlocked'),
+    collecting: t('bookmarkletBannerCollecting'),
+    sending: t('bookmarkletBannerSending'),
+    sent: t('bookmarkletBannerSent'),
+    downloadReady: t('bookmarkletBannerDownload'),
+    downloadBtn: t('bookmarkletBannerDownloadBtn'),
+    failed: t('bookmarkletBannerFailed'),
+    close: t('bookmarkletBannerClose'),
+    already: t('bookmarkletBannerAlready'),
+  });
   const dragRef = useRef<HTMLAnchorElement>(null);
   const codeRef = useRef<HTMLTextAreaElement>(null);
 
@@ -206,7 +222,9 @@ export function BookmarkletPanel({onImport, busy = false, appOrigin}: {
         <li>{t('bookmarkletStep1')}</li><li>{t('bookmarkletStep2')}</li>
         <li>{t('bookmarkletStep3')}</li><li>{t('bookmarkletStep4')}</li>
       </ol>
-      <p className="text-sm text-amber-700 dark:text-amber-300 mt-3">{t('bookmarkletMobile')}</p>
+      <p className="text-sm text-amber-700 dark:text-amber-300 mt-3">{t('bookmarkletOldCopy')}</p>
+      <p className="text-sm text-amber-700 dark:text-amber-300 mt-2">{t('bookmarkletPopupNote')}</p>
+      <p className="text-sm text-amber-700 dark:text-amber-300 mt-2">{t('bookmarkletMobile')}</p>
       <div className="flex flex-wrap items-center gap-3 mt-4">
         {/* href intentionally not set through React (it would be blocked);
             the effect above sets the real bookmarklet code via ref. */}

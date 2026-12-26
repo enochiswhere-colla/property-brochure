@@ -15,7 +15,7 @@ import {AiCleanCard,BrochureCleanToggle,ImageCleanPanel,emptyCleanState,type Cle
 import {CheckerSection,CheckerStatusChip,ReplaceOriginalPanel,TeachLogoPanel} from '../components/checker';
 import {filterImages,type CheckerFilter} from '../lib/checker';
 import {ScreenshotOcrPanel} from '../components/ocr';
-import {normalizeExtraction,failureMeta,canGoToStep,mapLegacyStep,CREATE_STEPS,draftKeyFor,initialEditColorsFont,detectPasteKind,parseImageUploadResult,captureRequest,parseCapture,validateCaptureMessage,fieldStateCounts,flaggedCount,cleanDisplayUrl,type Capture} from '../lib/repair';
+import {normalizeExtraction,failureMeta,canGoToStep,mapLegacyStep,CREATE_STEPS,draftKeyFor,initialEditColorsFont,detectPasteKind,parseImageUploadResult,captureRequest,parseCapture,validateCaptureMessage,fieldStateCounts,flaggedCount,cleanDisplayUrl,parseManualPrice,parseManualPositive,parseManualCount,splitManualList,type Capture} from '../lib/repair';
 
 // Four plain steps: Add property → Check details → Choose design → Download.
 // Check details holds the field checks, the photos (with logo cleaning) and
@@ -25,7 +25,15 @@ const BLOCKS=['cover','hero','stats','overview','specs','features','description'
 const BLOCK_LABEL:Record<string,string>={cover:'blockCover',hero:'blockHero',stats:'blockStats',overview:'blockOverview',specs:'blockSpecs',features:'blockFeatures',description:'blockDescription',gallery:'blockGallery',map:'blockMap',qr:'blockQr',contact:'blockContact'};
 const FONTS=['Inter','Montserrat','Playfair Display','Cormorant Garamond','Poppins','Anton','Space Grotesk','JetBrains Mono','Caveat','Archivo Black','Noto Nastaliq Urdu'];
 const DEFAULT_EDIT={title_override:'',description_override:'',footer:'',footer_override:'',tagline_override:'',contact_visibility:defaultContactVisibility(),qr_target:'whatsapp',font:'',bleed:false,colors:{primary:'',secondary:'',accent:''}};
-const manualSchema=z.object({title:z.string().min(3,'title'),category:z.string().optional(),purpose:z.string().optional(),price_amount:z.string().optional(),price_currency:z.string().optional(),city:z.string().optional(),area_name:z.string().optional(),address:z.string().optional(),area_value:z.string().optional(),area_unit:z.string().optional(),bedrooms:z.string().optional(),bathrooms:z.string().optional(),floors:z.string().optional(),parking:z.string().optional(),kitchens:z.string().optional(),lounges:z.string().optional(),drawing_rooms:z.string().optional(),servant_rooms:z.string().optional(),description_clean:z.string().optional()});
+// Manual entry is validated inline (message = i18n key, shown under the
+// field) and mirrored on the server: trimmed title of 3+ letters, price
+// and areas more than 0 (price also accepts "2.5 crore" / "85 lakh"),
+// room counts whole numbers from 0 up.
+const optManual=(parse:(v:string)=>number|null,msg:string)=>z.string().optional().refine(v=>!v?.trim()||parse(v)!=null,msg);
+const manualPrice=optManual(parseManualPrice,'manualPriceInvalid');
+const manualPositive=optManual(parseManualPositive,'manualPositiveNumber');
+const manualCount=optManual(parseManualCount,'manualWholeNumber');
+const manualSchema=z.object({title:z.string().trim().min(3,'manualTitleTooShort'),category:z.string().optional(),purpose:z.string().optional(),price_amount:manualPrice,price_currency:z.string().optional(),price_period:z.string().optional(),city:z.string().optional(),area_name:z.string().optional(),address:z.string().optional(),area_value:manualPositive,area_unit:z.string().optional(),covered_area:manualPositive,covered_area_unit:z.string().optional(),bedrooms:manualCount,bathrooms:manualCount,floors:manualCount,parking:manualCount,kitchens:manualCount,lounges:manualCount,drawing_rooms:manualCount,servant_rooms:manualCount,description_clean:z.string().optional(),features:z.string().optional(),amenities:z.string().optional(),nearby:z.string().optional()});
 const BUSY_LABEL:Record<string,string>={extract:'readingLink',paste:'readingText',html:'readingText',capture:'readingText',manual:'workingNow',img:'uploadingPhotos',ai:'workingNow',brand:'workingNow',apply:'workingNow',preview:'makingPreview',regen:'makingPreview',save:'workingNow',rot:'workingNow',crop:'workingNow',final:'workingNow'};
 
 function SortableImg({img,children}:{img:any;children:React.ReactNode}){const{attributes,listeners,setNodeRef,transform,transition}=useSortable({id:String(img.id)});
@@ -42,7 +50,7 @@ function BusyBanner({label,job,onCancel}:{label:string;job:any;onCancel?:()=>voi
 
 export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s.toast);const online=useStore(s=>s.online);const user=useStore(s=>s.user);const uiLang=useStore(s=>s.lang);const reduce=useReducedMotion();const draftKey=draftKeyFor(user);
  const[sp]=useSearchParams();const[step,setStep]=useState(0);const[tab,setTab]=useState(['paste','upload','manual','bookmarklet','screenshot'].includes(sp.get('mode')||'')?sp.get('mode')!:'url');const[url,setUrl]=useState(localStorage.getItem('app_shared_url')||'');
- const[paste,setPaste]=useState('');const[pasteKind,setPasteKind]=useState<'text'|'html'>('text');const[pasteDetected,setPasteDetected]=useState('');const[busy,setBusy]=useState('');const[job,setJob]=useState<any>(null);const[meta,setMeta]=useState<any>(null);const[failure,setFailure]=useState<any>(null);const[imageErrors,setImageErrors]=useState<string[]>([]);const[uploadName,setUploadName]=useState('');const[editCustom,setEditCustom]=useState({colors:false,font:false});const busyRef=useRef('');const renderedKeyRef=useRef('');
+ const[paste,setPaste]=useState('');const[pasteKind,setPasteKind]=useState<'text'|'html'>('text');const[pasteKindChosen,setPasteKindChosen]=useState(false);const[pasteDetected,setPasteDetected]=useState('');const[uploadDrag,setUploadDrag]=useState(false);const[busy,setBusy]=useState('');const[job,setJob]=useState<any>(null);const[meta,setMeta]=useState<any>(null);const[failure,setFailure]=useState<any>(null);const[imageErrors,setImageErrors]=useState<string[]>([]);const[uploadName,setUploadName]=useState('');const[editCustom,setEditCustom]=useState({colors:false,font:false});const busyRef=useRef('');const renderedKeyRef=useRef('');
  const[property,setProperty]=useState<any>(null);const[attested,setAttested]=useState(false);
  const[profileId,setProfileId]=useState<any>('');const[templateId,setTemplateId]=useState(localStorage.getItem('app_template')||'');
  const[layout,setLayout]=useState('a4');const[lang,setLang]=useState('en');const[changes,setChanges]=useState<any[]>([]);const[selChanges,setSelChanges]=useState<string[]>([]);
@@ -53,6 +61,9 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
  const[checkerFilter,setCheckerFilter]=useState<CheckerFilter>('all');const[enhancePhotos,setEnhancePhotos]=useState(false);const[enhanceNote,setEnhanceNote]=useState('');
  const[cropImg,setCropImg]=useState<any>(null);const[crop,setCrop]=useState({x:0,y:0});const[zoom,setZoom]=useState(1);const[cropArea,setCropArea]=useState<any>(null);
  const fileRef=useRef<HTMLInputElement>(null);const htmlRef=useRef<HTMLInputElement>(null);const lastSavedRef=useRef('');const[saveState,setSaveState]=useState('');
+ useEffect(()=>{const guard=(e:DragEvent)=>{if(e.dataTransfer?.types?.includes('Files'))e.preventDefault()};
+  window.addEventListener('dragover',guard);window.addEventListener('drop',guard);
+  return()=>{window.removeEventListener('dragover',guard);window.removeEventListener('drop',guard)}},[]);
  const profiles=useQuery({queryKey:['profiles'],queryFn:()=>api('/profiles')});const profileList=asArray(profiles.data);
  const templatesQ=useQuery({queryKey:['templates'],queryFn:()=>api('/templates')});
  const templateList=normalizeTemplates(templatesQ.data);
@@ -74,7 +85,21 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    const d=await api('/extract/url',{method:'POST',body:JSON.stringify({url:check.url})});
    if(d.property)return gotProperty(d,'url');const j=await pollJob(d.job_id,setJob);const p=await api('/properties/'+j.property_id);gotProperty({...p,extraction:j.extraction||p.extraction},'url')},{method:'url',url:link||url});
  const doPaste=(content?:string,kind?:'text'|'html')=>run('paste',async()=>gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:content??paste,kind:kind??pasteKind,source_url:url||undefined})}),'paste'),{method:'paste',url});
- const uploadHtml=(f:File)=>{setUploadName(`${f.name} (${Math.round(f.size/1024)} KB)`);return run('html',async()=>{if(/\.json$/i.test(f.name)){return importCaptureInner(parseCapture(await f.text()))}const fd=new FormData();fd.append('file',f);if(url)fd.append('source_url',url);gotProperty(await api('/extract/upload-html',{method:'POST',body:fd}),'upload')},{method:'upload',url})};
+ // Several screenshots of one listing: each was read on-device; the server
+ // parses each and merges the fields (first non-empty / longest
+ // description), then Check details shows the merged result to verify.
+ const doScreenshots=(texts:string[])=>run('paste',async()=>gotProperty(await api('/extract/screenshots',{method:'POST',body:JSON.stringify({ocr_texts:texts,source_url:url||undefined})}),'screenshot_ocr'),{method:'screenshot_ocr',url});
+ const uploadHtml=(f:File)=>{setUploadName(`${f.name} (${Math.round(f.size/1024)} KB)`);return run('html',async()=>{
+   if(/\.json$/i.test(f.name)){let capture:Capture;
+     try{capture=parseCapture(await f.text())}
+     catch(e:any){throw new Error(t(e?.message==='captureEmpty'?'captureEmpty':'captureInvalidJson'))}
+     return importCaptureInner(capture)}
+   const fd=new FormData();fd.append('file',f);if(url)fd.append('source_url',url);gotProperty(await api('/extract/upload-html',{method:'POST',body:fd}),'upload')},{method:'upload',url})};
+ // One saved page at a time: extra dropped/chosen files are named in a
+ // toast instead of being silently ignored.
+ const uploadHtmlFiles=(files:File[])=>{if(!files.length)return;
+   if(files.length>1)toast(t('uploadOneFileOnly'),'info');
+   uploadHtml(files[0])};
  const importCaptureInner=async(c:Capture)=>{try{gotProperty(await api('/extract/capture',{method:'POST',body:JSON.stringify(captureRequest(c))}),'capture')}
   catch(e:any){if(e?.status!==404&&e?.status!==405)throw e;
    gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:c.html||c.text||c.title,kind:c.html?'html':'text',source_url:c.source_url||undefined})}),'capture')}};
@@ -97,7 +122,12 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
     ack();importCapture(capture)}
    catch{errToast(new Error(t('captureInvalidJson')))}};
   window.addEventListener('message',onMsg);return()=>window.removeEventListener('message',onMsg)},[]); // eslint-disable-line
- const doManual=(v:any)=>run('manual',async()=>{const fields:any={};Object.entries(v).forEach(([k,val])=>{if(val!==''&&val!=null)fields[k]=isNaN(Number(val))||k==='title'||k==='city'||k==='area_name'||k==='address'||k==='description_clean'||k==='category'||k==='purpose'||k==='price_currency'||k==='area_unit'?val:Number(val)});gotProperty(await api('/extract/manual',{method:'POST',body:JSON.stringify({fields})}),'manual')},{method:'manual'});
+ const doManual=(v:any)=>run('manual',async()=>{const fields:any={};
+   const numeric:Record<string,(x:string)=>number|null>={price_amount:parseManualPrice,area_value:parseManualPositive,covered_area:parseManualPositive,bedrooms:parseManualCount,bathrooms:parseManualCount,kitchens:parseManualCount,lounges:parseManualCount,drawing_rooms:parseManualCount,servant_rooms:parseManualCount,floors:parseManualCount,parking:parseManualCount};
+   Object.entries(v).forEach(([k,val]:any)=>{if(k==='features'||k==='amenities'||k==='nearby')return;
+     const text=typeof val==='string'?val.trim():val;if(text===''||text==null)return;
+     fields[k]=numeric[k]?numeric[k](String(text)):text});
+   gotProperty(await api('/extract/manual',{method:'POST',body:JSON.stringify({fields,features:splitManualList(v.features),amenities:splitManualList(v.amenities),nearby:splitManualList(v.nearby)})}),'manual')},{method:'manual'});
  const patchField=async(name:string,patch:any)=>{const prev=property;const next={...property,fields:{...property.fields,[name]:{...(property.fields[name]||{source:'manual',confidence:1}),...patch}}};setProperty(next);
    try{await api('/properties/'+property.id,{method:'PATCH',body:JSON.stringify({fields:{[name]:patch}})});setMeta((m:any)=>m?normalizeExtraction({property:next,extraction:{...m,missing:undefined,fields_count:undefined,photos_count:undefined}},m.method):m)}catch(e){setProperty(prev);errToast(e)}};
  const attest=async(v:boolean)=>{setAttested(v);if(v&&property?.id)try{await api(`/properties/${property.id}/attest`,{method:'POST',body:JSON.stringify({authorized:true})})}catch(e){setAttested(false);errToast(e)}};
@@ -130,7 +160,7 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    if(d.property)setProperty(d.property);(d.summary||[]).forEach((s:string)=>toast(s,'ok'))});
  const settings=(e:any=edit)=>({blocks,block_order:blocks,title_override:e.title_override,description_override:e.description_override,footer:e.footer_override,footer_override:e.footer_override,tagline_override:e.tagline_override,contact_visibility:normalizeContactVisibility(e.contact_visibility),qr_target:normalizeQrTarget(e.qr_target),...(e.colors?.primary?{colors:e.colors}:{}),...(e.font?{font:e.font}:{}),bleed:e.bleed,auto_clean:autoCleanAll,clean_choices:cleanState.choices,enhance_photos:enhancePhotos});
  const ensureBrochure=async(tplId:string=templateId,editOverride?:any)=>{if(!attested)throw new Error(t('attestFirst'));const body={property_id:property.id,profile_id:profileId||undefined,template_id:tplId,layout,language:lang,settings:settings(editOverride)};
-   const patchBody={template_id:tplId,layout,language:lang,settings:settings(editOverride)};
+   const patchBody={template_id:tplId,profile_id:profileId||'',layout,language:lang,settings:settings(editOverride)};
    const b=brochure?.id?await api('/brochures/'+brochure.id,{method:'PATCH',body:JSON.stringify(patchBody)}):await api('/brochures',{method:'POST',body:JSON.stringify(body)});
    setBrochure(b);lastSavedRef.current=JSON.stringify(settings(editOverride));return b};
  useEffect(()=>{if(!brochure?.id||busy)return;const cur=JSON.stringify(settings());if(cur===lastSavedRef.current)return;
@@ -166,15 +196,21 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    if(s)setEdit((e:any)=>({...e,contact_visibility:normalizeContactVisibility(s.contact_visibility??e.contact_visibility),qr_target:normalizeQrTarget(s.qr_target??e.qr_target),footer_override:s.footer_override??e.footer_override,tagline_override:s.tagline_override??e.tagline_override}));
    profiles.refetch();const p=await api(`/brochures/${b.id}/preview`,{method:'POST'});setPages(p.pages||[]);setPreviewVersion(v=>v+1);toast(t('regenerateProfile'),'ok')}
   catch(e:any){if(e?.status===404||e?.status===405)toast(t('regenerateProfile'),'err',t('regenerateUnavailable'));else errToast(e)}});
- const download=async(format:string)=>run('dl',async()=>{const b=await ensureBrochure();
+ // Render first, then download: a fresh brochure has no rendered file yet,
+ // so downloading straight away 404s. Download and Share share this path.
+ const renderAndFetch=async(format:string)=>{const b=await ensureBrochure();
    try{const j=await api(`/brochures/${b.id}/render`,{method:'POST',body:JSON.stringify({format})});if(j.job_id)await pollJob(j.job_id,setJob)}catch(e:any){if(e.status!==404&&e.status!==405)throw e}
    const blob=await api(`/brochures/${b.id}/download?format=${format}`);
-   downloadBlob(blob instanceof Blob?blob:new Blob([JSON.stringify(blob)]),`brochure.${format==='jpg'?'jpg':format}`);toast(t('download'),'ok')});
- const share=async()=>{const title=fieldVal(property,'title')||t('shareBrochureText');
-   try{const b=await ensureBrochure();const blob=await api(`/brochures/${b.id}/download?format=pdf`);
-     const file=new File([blob instanceof Blob?blob:new Blob([blob])],'brochure.pdf',{type:'application/pdf'});
-     if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({title,files:[file]});return}
-     downloadBlob(file,'brochure.pdf');toast(t('download'),'ok')}catch(e){errToast(e)}};
+   return blob instanceof Blob?blob:new Blob([JSON.stringify(blob)])};
+ const download=async(format:string)=>run('dl',async()=>{const blob=await renderAndFetch(format);
+   downloadBlob(blob,`brochure.${format==='jpg'?'jpg':format}`);toast(t('download'),'ok')});
+ const share=async()=>run('dl',async()=>{const title=fieldVal(property,'title')||t('shareBrochureText');
+   const blob=await renderAndFetch('pdf');
+   const file=new File([blob],'brochure.pdf',{type:'application/pdf'});
+   if(navigator.canShare&&navigator.canShare({files:[file]})){
+     try{await navigator.share({title,files:[file]})}catch(e:any){if(e?.name!=='AbortError')throw e}
+     return}
+   downloadBlob(file,'brochure.pdf');toast(t('download'),'ok')});
  const selectedProfile=profileList.find((p:any)=>String(p.id)===String(profileId));
  const tpl=templateList.find(x=>x.id===templateId)||templateList[0];
  const cropSrc=useAuthImageUrl(cropImg?.url||cropImg?.thumb_url);
@@ -205,24 +241,35 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
   {tab==='paste'&&<div>
    <h2 className="font-extrabold text-lg">{t('pasteTextTitle')}</h2>
    <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 mb-3">{t('pasteTextGuide')}</p>
-   <div className="flex gap-2 mb-2">{(['text','html'] as const).map(k=><button key={k} aria-pressed={pasteKind===k} className={pasteKind===k?'btn':'btn2'} onClick={()=>setPasteKind(k)}>{k.toUpperCase()}</button>)}</div>
+   <div className="flex gap-2 mb-2">{(['text','html'] as const).map(k=><button key={k} aria-pressed={pasteKind===k} className={pasteKind===k?'btn':'btn2'} onClick={()=>{setPasteKind(k);setPasteKindChosen(true);setPasteDetected(t('pasteKindChosen',{kind:k.toUpperCase()}))}}>{k.toUpperCase()}</button>)}</div>
    <label className="label" htmlFor="paste">{t('pasteTextTitle')}</label>
-   <textarea id="paste" rows={12} className="input !text-base" placeholder={t('pasteTextPlaceholder')} value={paste} onChange={e=>{setPaste(e.target.value);const k=detectPasteKind(e.target.value);setPasteKind(k);setPasteDetected(e.target.value.trim()?(k==='html'?t('pasteDetectedHtml'):t('pasteDetectedText')):'')}}/>
+   <textarea id="paste" rows={12} className="input !text-base" placeholder={t('pasteTextPlaceholder')} value={paste} onChange={e=>{setPaste(e.target.value);
+     // Once the user picks TEXT/HTML themselves, auto-detect never overrides it.
+     if(pasteKindChosen){setPasteDetected(t('pasteKindChosen',{kind:pasteKind.toUpperCase()}));return}
+     const k=detectPasteKind(e.target.value);setPasteKind(k);setPasteDetected(e.target.value.trim()?(k==='html'?t('pasteDetectedHtml'):t('pasteDetectedText')):'')}}/>
    {pasteDetected&&<p className="text-sm text-brand-700 dark:text-brand-100 mt-1" role="status">{pasteDetected}</p>}
    <PasteTextSummary text={paste}/>
    <input aria-label={t('sourceUrlOptional')} dir="ltr" className="input mt-3" placeholder={t('sourceUrlOptional')} value={url} onChange={e=>setUrl(e.target.value)}/>
    <button className="btn mt-3" disabled={!paste.trim()||!!busy} onClick={()=>doPaste()}>{busy==='paste'?t('readingText'):t('continue')}</button></div>}
-  {tab==='screenshot'&&<ScreenshotOcrPanel busy={busy==='paste'} onUseText={text=>doPaste(text,'text')}/>}
-  {tab==='upload'&&<div onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();const f=e.dataTransfer.files?.[0];if(f)uploadHtml(f)}}><h2 className="font-extrabold text-lg mb-1">{t('altUpload')}</h2><p className="text-sm text-slate-500 mb-3">{t('uploadGuide')}</p>
+  {tab==='screenshot'&&<ScreenshotOcrPanel busy={busy==='paste'} onUseTexts={doScreenshots}/>}
+  {tab==='upload'&&<div data-testid="upload-dropzone" className={`rounded-2xl border-2 border-dashed p-4 transition-colors ${uploadDrag?'border-brand-600 bg-brand-50 dark:bg-slate-800':'border-slate-300 dark:border-slate-600'}`}
+   onDragEnter={e=>{e.preventDefault();setUploadDrag(true)}}
+   onDragOver={e=>{e.preventDefault();setUploadDrag(true)}}
+   onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))setUploadDrag(false)}}
+   onDrop={e=>{e.preventDefault();setUploadDrag(false);uploadHtmlFiles([...(e.dataTransfer.files||[])])}}>
+   <h2 className="font-extrabold text-lg mb-1">{t('altUpload')}</h2><p className="text-sm text-slate-500 mb-1">{t('uploadGuide')}</p>
+   <p className={`text-sm font-semibold mb-3 ${uploadDrag?'text-brand-700 dark:text-brand-100':'text-slate-500'}`} role="status">{t('uploadDropHere')}</p>
    <input aria-label={t('sourceUrlOptional')} dir="ltr" className="input mb-3" placeholder={t('sourceUrlOptional')} value={url} onChange={e=>setUrl(e.target.value)}/>
    <button className="btn" disabled={!!busy} onClick={()=>htmlRef.current?.click()}><Upload size={16}/>{busy==='html'?t('readingText'):t('uploadHtml')}</button>
    {uploadName&&<p className="text-sm mt-2" role="status">{t('uploadChosen')}: {uploadName}</p>}
-   <input ref={htmlRef} type="file" accept=".html,.htm,.mhtml,.json,image/*" className="sr-only" aria-label={t('uploadHtml')} onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)uploadHtml(f)}}/></div>}
+   <input ref={htmlRef} type="file" multiple accept=".html,.htm,.mhtml,.mht,.json,image/*" className="sr-only" aria-label={t('uploadHtml')} onChange={e=>{const fs=[...(e.target.files||[])];e.target.value='';uploadHtmlFiles(fs)}}/></div>}
   {tab==='manual'&&<form onSubmit={manual.handleSubmit(doManual)} className="grid sm:grid-cols-2 gap-3">
-   {[['title',t('title')+' *','text'],['city',t('city'),'text'],['area_name',t('areaName'),'text'],['address',t('address'),'text'],['price_amount',t('priceAmount'),'decimal'],['area_value',t('areaValue'),'decimal'],['bedrooms',t('bedrooms'),'numeric'],['bathrooms',t('bathrooms'),'numeric'],['kitchens',t('kitchens'),'numeric'],['lounges',t('lounges'),'numeric'],['drawing_rooms',t('drawingRooms'),'numeric'],['servant_rooms',t('servantRooms'),'numeric'],['floors',t('floors'),'numeric'],['parking',t('parking'),'numeric']].map(([k,l,mode])=>(
-   <div key={k}><label className="label" htmlFor={'m-'+k}>{l}</label><input id={'m-'+k} className="input" inputMode={mode as any} {...manual.register(k as any)}/>{(manual.formState.errors as any)[k]&&<p className="text-red-600 text-sm" role="alert">{t('titleRequired')}</p>}</div>))}
-   {[['category',t('category'),[['house',t('house')],['apartment',t('apartment')],['plot',t('plot')],['commercial',t('commercial')],['farmhouse',t('farmhouse')]]],['purpose',t('purpose'),[['sale',t('forSale')],['rent',t('forRent')]]],['price_currency',t('currency'),[['PKR','PKR'],['USD','USD'],['AED','AED'],['GBP','GBP']]],['area_unit',t('areaUnit'),[['marla','Marla'],['kanal','Kanal'],['sqft','Sq ft'],['sqyd','Sq yd'],['sqm','Sq m'],['acre','Acre']]]].map(([k,l,opts]:any)=>(
+   {[['title',t('title')+' *','text'],['city',t('city'),'text'],['area_name',t('areaName'),'text'],['address',t('address'),'text'],['price_amount',t('priceAmount'),'text'],['area_value',t('areaValue'),'decimal'],['covered_area',t('coveredArea'),'decimal'],['bedrooms',t('bedrooms'),'numeric'],['bathrooms',t('bathrooms'),'numeric'],['kitchens',t('kitchens'),'numeric'],['lounges',t('lounges'),'numeric'],['drawing_rooms',t('drawingRooms'),'numeric'],['servant_rooms',t('servantRooms'),'numeric'],['floors',t('floors'),'numeric'],['parking',t('parking'),'numeric']].map(([k,l,mode])=>(
+   <div key={k}><label className="label" htmlFor={'m-'+k}>{l}</label><input id={'m-'+k} className="input" inputMode={mode as any} aria-invalid={!!(manual.formState.errors as any)[k]} aria-describedby={(manual.formState.errors as any)[k]?'m-'+k+'-err':undefined} {...manual.register(k as any)}/>{(manual.formState.errors as any)[k]&&<p id={'m-'+k+'-err'} className="text-red-600 text-sm mt-1" role="alert">{t((manual.formState.errors as any)[k].message||'titleRequired')}</p>}</div>))}
+   {[['category',t('category'),[['house',t('house')],['apartment',t('apartment')],['plot',t('plot')],['commercial',t('commercial')],['farmhouse',t('farmhouse')]]],['purpose',t('purpose'),[['sale',t('forSale')],['rent',t('forRent')]]],['price_currency',t('currency'),[['PKR','PKR'],['USD','USD'],['AED','AED'],['GBP','GBP']]],['price_period',t('pricePeriod'),[['month',t('pricePerMonth')],['year',t('pricePerYear')]]],['area_unit',t('areaUnit'),[['marla','Marla'],['kanal','Kanal'],['sqft','Sq ft'],['sqyd','Sq yd'],['sqm','Sq m'],['acre','Acre']]],['covered_area_unit',t('coveredAreaUnit'),[['marla','Marla'],['kanal','Kanal'],['sqft','Sq ft'],['sqyd','Sq yd'],['sqm','Sq m'],['acre','Acre']]]].map(([k,l,opts]:any)=>(
    <div key={k}><label className="label" htmlFor={'m-'+k}>{l}</label><select id={'m-'+k} className="input" defaultValue="" {...manual.register(k)}><option value="">{t('choose')}</option>{opts.map(([v,ol]:any)=><option key={v} value={v}>{ol}</option>)}</select></div>))}
+   {[['features',t('features')],['amenities',t('amenities')],['nearby',t('nearby')]].map(([k,l])=>(
+   <div key={k}><label className="label" htmlFor={'m-'+k}>{l}</label><textarea id={'m-'+k} rows={3} className="input" aria-describedby={'m-'+k+'-help'} {...manual.register(k as any)}/><p id={'m-'+k+'-help'} className="text-xs text-slate-500 mt-1">{t('manualListHelp')}</p></div>))}
    <div className="sm:col-span-2"><label className="label" htmlFor="m-desc">{t('description')}</label><textarea id="m-desc" rows={4} className="input" {...manual.register('description_clean')}/></div>
    <button className="btn sm:col-span-2" disabled={!!busy}>{busy==='manual'?t('workingNow'):t('continue')}</button></form>}
   {tab==='bookmarklet'&&<BookmarkletPanel onImport={importCapture} busy={busy==='capture'}/>}

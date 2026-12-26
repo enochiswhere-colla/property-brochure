@@ -1,4 +1,4 @@
-import hashlib, io, json, os, re, secrets, shutil, smtplib, threading, time, zipfile
+import hashlib, io, json, math, os, re, secrets, shutil, smtplib, threading, time, zipfile
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -81,14 +81,74 @@ def _invalidate_rendered(db, property_id=None, profile_id=None,
                                   profile_id=profile_id, org_id=org_id,
                                   brochure_id=brochure_id)
 
+# Manual-entry ranges, mirrored by the frontend form: price/area must be
+# positive, room counts whole and non-negative, title at least 3 letters.
+# Price also accepts how people write it ("2.5 crore", "85 lakh").
+_PRICE_MULTIPLIERS = {"crore": 10**7, "crores": 10**7, "کروڑ": 10**7,
+                      "lakh": 10**5, "lakhs": 10**5, "lac": 10**5,
+                      "lacs": 10**5, "لاکھ": 10**5}
+_COUNT_FIELDS = {"bedrooms", "bathrooms", "kitchens", "floors", "lounges",
+                 "drawing_rooms", "servant_rooms", "parking"}
+_POSITIVE_FIELDS = {"price_amount", "area_value", "covered_area"}
+_FIELD_RANGES = {"price_amount": (0, 10**15), "area_value": (0, 10**9),
+                 "covered_area": (0, 10**9), "construction_year": (1800, 2100),
+                 "latitude": (-90, 90), "longitude": (-180, 180)}
+
 def _coerce_numeric(k, v):
     if v in (None, ""): return v
-    try:
-        n = float(str(v).replace(",", ""))
-        return int(n) if n == int(n) else n
-    except Exception:
+    if isinstance(v, bool):
         err(400, f"'{k}' must be a number.", "validation",
             f"Enter {k.replace('_', ' ')} as a number, for example 4 or 5.5.")
+    try:
+        if isinstance(v, str) and k == "price_amount":
+            m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z\u0600-\u06FF]+)?\s*",
+                             v.replace(",", ""))
+            if not m or (m.group(2) and m.group(2).lower() not in _PRICE_MULTIPLIERS):
+                raise ValueError(v)
+            n = float(m.group(1)) * _PRICE_MULTIPLIERS.get(
+                (m.group(2) or "").lower(), 1)
+        else:
+            n = float(str(v).replace(",", "")) if isinstance(v, str) else float(v)
+        if not math.isfinite(n):
+            raise ValueError(v)
+        return int(n) if n == int(n) else n
+    except Exception:
+        fix = ("Write the price as a number, for example 25000000, "
+               "2.5 crore or 85 lakh." if k == "price_amount" else
+               f"Enter {k.replace('_', ' ')} as a number, for example 4 or 5.5.")
+        err(400, f"'{k}' must be a number.", "validation", fix)
+
+def _validate_field_value(k, v):
+    """Range-check one user-entered field value (already numeric-coerced).
+    Empty values pass: clearing a field in Check details stays allowed."""
+    if v in (None, ""):
+        return v
+    if k == "title":
+        title = str(v).strip()
+        if len(title) < 3:
+            err(400, "Title must be at least 3 letters.", "validation",
+                "Write a title of at least 3 letters.")
+        return title
+    if k in _COUNT_FIELDS:
+        if not float(v).is_integer() or not 0 <= v <= 1000:
+            err(400, f"'{k}' must be a whole number from 0 to 1000.",
+                "validation",
+                f"Enter {k.replace('_', ' ')} as a whole number, 0 or more, "
+                "for example 0, 1 or 4.")
+        return int(v)
+    if k in _FIELD_RANGES:
+        lo, hi = _FIELD_RANGES[k]
+        if k in _POSITIVE_FIELDS:
+            if not lo < v <= hi:
+                err(400, f"'{k}' must be more than 0.", "validation",
+                    "Write a number more than 0, for example 5 or 5.5."
+                    if k != "price_amount" else
+                    "Write the price as a number more than 0, for example "
+                    "25000000, 2.5 crore or 85 lakh.")
+        elif not lo <= v <= hi:
+            err(400, f"'{k}' must be between {lo} and {hi}.", "validation",
+                f"Check the {k.replace('_', ' ')} and try again.")
+    return v
 
 KNOWN_FIELDS = {
     "title", "category", "purpose", "price_amount", "price_currency", "price_period",
@@ -366,6 +426,10 @@ def _validate_profile(body):
 
 class ExtractUrlIn(BaseModel): url: str
 class PasteIn(BaseModel): content: str; kind: str = "text"; source_url: str | None = None
+class ScreenshotsIn(BaseModel):
+    # One OCR text per screenshot, in the order the user added them.
+    # Reading happens on the user's device; only the words are sent.
+    ocr_texts: list[str] = []; source_url: str | None = None
 class ManualIn(BaseModel):
     fields: dict = {}; features: list = []; amenities: list = []; nearby: list = []
     extra_specs: list = []
@@ -1297,6 +1361,49 @@ async def extract_screenshot(file: UploadFile = File(...), ocr_text: str = Form(
 
 
 
+MAX_SCREENSHOTS = 12
+
+
+@app.post("/api/extract/screenshots")
+def extract_screenshots(body: ScreenshotsIn, db: Session = Depends(get_db),
+                        user=Depends(current_user)):
+    """Several screenshots of one listing, read on the user's device.
+
+    Each screenshot's words are parsed separately and merged (first
+    non-empty field wins, longest description wins, conflicts flagged) —
+    see extraction.extract_from_screenshots. One property is saved and
+    the user lands on Check details to verify every value.
+    """
+    texts = [t for t in (body.ocr_texts or []) if isinstance(t, str)]
+    if len(texts) > MAX_SCREENSHOTS:
+        err(413, f"Too many screenshots — add up to {MAX_SCREENSHOTS} at a time.",
+            "too_large", "Remove some screenshots and try again.")
+    if any(len(t) > 200000 for t in texts) or sum(len(t) for t in texts) > 1000000:
+        err(413, "Screenshot text is too large.", "too_large",
+            "Use fewer or smaller screenshots.")
+    try:
+        source = extraction.validate_source_url(body.source_url)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url", "Remove or correct the source link.",
+            extraction=extraction.error_metadata(
+                body.source_url or "", "screenshot_ocr", status="invalid_url",
+                error_code="invalid_url", error_message=str(e)))
+    try:
+        result = extraction.extract_from_screenshots(texts, source or "")
+    except extraction.FetchError as e:
+        err(422, str(e), e.code, e.fix,
+            extraction=extraction.error_metadata(
+                source or "", "screenshot_ocr", status=e.status,
+                error_code=e.code, error_message=str(e)))
+    prop = save_extracted(db, user, result, source, method="screenshot_ocr")
+    used = len([t for t in texts if t.strip()])
+    audit(db, user, "extract_screenshots", f"{used} screenshot(s)")
+    db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"],
+            "screenshots": {"count": len(texts), "used": used}}
+
+
 @app.post("/api/extract/upload-html")
 async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""),
                          db: Session = Depends(get_db), user=Depends(current_user)):
@@ -1373,16 +1480,15 @@ def extract_manual(body: ManualIn, db: Session = Depends(get_db), user=Depends(c
             "lounges, drawing_rooms, servant_rooms, construction_status, …).")
     fields = {}
     for k, v in (body.fields or {}).items():
-        if v in (None, ""):
+        if v in (None, "") or (isinstance(v, str) and not v.strip()):
             continue
-        if k in NUMERIC_FIELDS and isinstance(v, str):
-            try:
-                v = float(v.replace(",", ""))
-                v = int(v) if v == int(v) else v
-            except ValueError:
-                err(400, f"Field '{k}' must be a number.", "bad_field",
-                    "Enter numbers only for price, area and room counts.")
+        if k in NUMERIC_FIELDS:
+            v = _coerce_numeric(k, v)
+        v = _validate_field_value(k, v)
         fields[k] = make_field(v, "manual", "", 1.0, verified=True)
+    if "title" not in fields:
+        err(400, "Title must be at least 3 letters.", "validation",
+            "Write a title of at least 3 letters.")
     if not fields:
         _empty_extraction_err("manual")
     features, amenities, nearby = split_features(
@@ -1439,6 +1545,8 @@ def patch_property(property_id: str, body: PropertyPatchIn, db: Session = Depend
         _val = v.get("value") if isinstance(v, dict) else v
         if k in NUMERIC_FIELDS and _val not in (None, ""):
             _val = _coerce_numeric(k, _val)
+        if _val not in (None, ""):
+            _val = _validate_field_value(k, _val)
             v = {**v, "value": _val} if isinstance(v, dict) else _val
         if isinstance(v, dict):
             old = fields.get(k, {})

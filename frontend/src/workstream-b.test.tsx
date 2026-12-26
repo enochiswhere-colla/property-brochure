@@ -193,19 +193,19 @@ describe('photo cleaning (watermark) UI', () => {
 describe('screenshot reading (OCR)', () => {
   it('reads a screenshot, shows the words for checking, then hands them to extraction', async () => {
     ocrMock.mockResolvedValue('5 Marla house for sale in DHA, PKR 1.8 Crore, 3 bedrooms');
-    const onUseText = vi.fn();
-    render(<ScreenshotOcrPanel busy={false} onUseText={onUseText} />);
+    const onUseTexts = vi.fn();
+    render(<ScreenshotOcrPanel busy={false} onUseTexts={onUseTexts} />);
     const file = new File(['x'], 'shot.png', {type: 'image/png'});
     fireEvent.change(screen.getByLabelText(/Choose screenshot/), {target: {files: [file]}});
     const box = await screen.findByLabelText(/Words we found/);
     expect((box as HTMLTextAreaElement).value).toContain('5 Marla house');
     expect(ocrMock).toHaveBeenCalledWith(file, 'eng+urd', expect.any(Function));
     fireEvent.click(screen.getByRole('button', {name: /Use these words/}));
-    expect(onUseText).toHaveBeenCalledWith(expect.stringContaining('PKR 1.8 Crore'));
+    expect(onUseTexts).toHaveBeenCalledWith([expect.stringContaining('PKR 1.8 Crore')]);
   });
   it('says plainly when no words could be read', async () => {
     ocrMock.mockResolvedValue('');
-    render(<ScreenshotOcrPanel busy={false} onUseText={() => {}} />);
+    render(<ScreenshotOcrPanel busy={false} onUseTexts={() => {}} />);
     fireEvent.change(screen.getByLabelText(/Choose screenshot/),
       {target: {files: [new File(['x'], 'shot.png', {type: 'image/png'})]}});
     expect(await screen.findByText(/No words could be read/)).toBeTruthy();

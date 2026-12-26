@@ -992,7 +992,7 @@ def detect_branding(text: str, extra: dict | None = None) -> dict:
 
 _LABEL_LINE = re.compile(  # label lines stripped from descriptions
     r"^\s*(price|demand|rent|area|plot area|covered area|bedrooms?|beds?|bathrooms?|baths?|"
-    r"kitchens?|floors?|parking(?: for \d+ cars?)?|built|features|amenities|type|property type|purpose|city|location|address|contact|call|"
+    r"kitchens?|floors?|parking(?: for \d+ cars?)?|built|features|amenities|description|details|type|property type|purpose|city|location|address|contact|call|"
     r"phone|whatsapp|email|website|agent|agency|dealer|seller|listed by|listing id|ad id|property id|reference|ref|قیمت|کرایہ|رقبہ|بیڈ ?روم|باتھ ?روم|شہر|پتہ|رابطہ|تفصیل)"
     r"\s*[:\-]", re.I)
 
