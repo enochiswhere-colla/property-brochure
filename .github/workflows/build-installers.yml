@@ -158,9 +158,18 @@ jobs:
             libssl-dev \
             patchelf
 
+      - name: Cache watermark AI models (preinstalled in installer)
+        uses: actions/cache@v4
+        with:
+          path: packaging/models
+          key: ai-models-lama-1faef530-migan-6f1f3530
+
+      - name: Fetch + verify AI models (build time, never user download)
+        run: python packaging/fetch_models.py
+
       - name: Freeze brochure-server sidecar (PyInstaller)
         # Chromium is bundled once via Tauri resources; skip the duplicate copy.
-        run: python packaging/build_sidecar.py --skip-browsers
+        run: python packaging/build_sidecar.py --skip-browsers --require-models
 
       - name: Stage sidecar where Tauri expects it
         # packaging/build_sidecar.py freezes with PyInstaller --onedir into
@@ -214,6 +223,12 @@ jobs:
           # Smoke-test the original frozen executable (with _internal/
           # beside it), never a lone staged copy.
           echo "SIDECAR_PATH=${src:-$dest}" >> "$GITHUB_ENV"
+
+      - name: Stage AI models as Tauri resource
+        run: |
+          mkdir -p desktop/src-tauri/resources/models
+          cp packaging/models/lama_fp32.onnx packaging/models/migan_pipeline_v2.onnx desktop/src-tauri/resources/models/
+          ls -lh desktop/src-tauri/resources/models
 
       - name: Install Tauri CLI
         working-directory: desktop
