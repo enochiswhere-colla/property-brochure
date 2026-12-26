@@ -1,0 +1,400 @@
+# Build installable Property Brochure apps for Windows, macOS, Linux and
+# Android. Every artifact is renamed to the exact PropertyBrochure-* file
+# name the download page and docs/INSTALLABLE_APP.md promise.
+#
+# Free-only notes:
+# - Public repositories get unlimited GitHub Actions minutes. On a private
+#   repository, macOS runners bill at 10x the Linux rate (Windows 2x), so
+#   this workflow intentionally runs only on manual dispatch or a version
+#   tag -- never on every push/PR. One full 4-platform run is roughly
+#   30-60 billed minutes on Linux/Windows plus 2x ~20-40 macOS minutes
+#   (x10 multiplier) on a private repo; keep tags deliberate.
+# - Installers are UNSIGNED for the first release ($0). Windows SmartScreen
+#   and macOS Gatekeeper will warn on first launch; see desktop/README.md.
+#   macOS builds are ad-hoc signed (APPLE_SIGNING_IDENTITY="-") because
+#   Apple Silicon refuses to run completely unsigned binaries.
+#
+# Pipeline per platform: build frontend -> freeze the Python backend into
+# the brochure-server sidecar (packaging/build_sidecar.py) -> stage the
+# sidecar + Playwright Chromium where Tauri expects them -> tauri build
+# (NSIS .exe / .dmg / AppImage + .deb) -> upload artifacts -> smoke-test
+# the frozen sidecar with the same CLI the desktop shell uses.
+#
+# Tagging v* (e.g. v3.1.0) additionally publishes a GitHub Release with all
+# platforms' installers attached (installer files only, never bundle
+# internals). The Android APK is test-signed (original release keystore
+# missing), so it cannot install over an older copy -- uninstall first.
+
+name: Build installers
+
+"on":
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-installers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+          # Intel Macs. NOTE: GitHub has been retiring macos-13; if this
+          # leg stops being picked up, it is the runner image, not the
+          # code -- see desktop/README.md before changing it.
+          # macos-13 (Intel) runners are retired by GitHub; an Intel .dmg
+          # cannot be frozen on Apple Silicon (PyInstaller), so no Intel
+          # leg -- it would hang/fail and block the Release. Windows is
+          # the priority platform; macOS Apple Silicon still builds.
+          - os: macos-14
+            label: macos-apple-silicon
+          - os: ubuntu-22.04
+            label: linux-x64
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Playwright downloads Chromium straight into the folder Tauri
+      # bundles as the "chromium" resource (PLAYWRIGHT_BROWSERS_PATH).
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/desktop/src-tauri/resources/chromium
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore binary assets (fonts, icons, thumbnails, OCR data)
+        # Binary assets are stored base64-encoded under assets/ (the
+        # publishing snapshot only carries UTF-8); reconstruct the
+        # original files byte-for-byte, checksum-verified.
+        run: python3 packaging/restore_binary_assets.py
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt -r backend/requirements-optional.txt pyinstaller
+
+      - name: Cache Playwright Chromium
+        id: chromium-cache
+        uses: actions/cache@v4
+        with:
+          path: desktop/src-tauri/resources/chromium
+          key: chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/requirements.txt') }}
+
+      - name: Download Playwright Chromium (headless shell)
+        if: steps.chromium-cache.outputs.cache-hit != 'true'
+        # The backend only launches headless Chromium (backend/app/browser.py),
+        # so the smaller headless shell is enough and keeps installers lean.
+        run: python -m playwright install --only-shell chromium
+
+      - name: Verify staged Chromium
+        run: |
+          echo "Chromium staged under: $PLAYWRIGHT_BROWSERS_PATH"
+          found="$(find desktop/src-tauri/resources/chromium \
+            \( -name 'chrome-headless-shell*' -o -name 'headless_shell*' \) \
+            -type f | head -n 1)"
+          if [ -z "$found" ]; then
+            echo "::error::No headless Chromium found to bundle."
+            ls -la desktop/src-tauri/resources/chromium || true
+            exit 1
+          fi
+          echo "Bundling: $found"
+          du -sh desktop/src-tauri/resources/chromium
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop/src-tauri/target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/src-tauri/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Linux system dependencies for Tauri
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Freeze brochure-server sidecar (PyInstaller)
+        # Chromium is bundled once via Tauri resources; skip the duplicate copy.
+        run: python packaging/build_sidecar.py --skip-browsers
+
+      - name: Stage sidecar where Tauri expects it
+        # packaging/build_sidecar.py freezes with PyInstaller --onedir into
+        # packaging/dist-sidecar/ (brochure-server + _internal/ + resources/).
+        # The shell spawns the bundled sidecar/ resource folder so _internal/
+        # stays next to the executable on every OS; the Tauri externalBin
+        # copy (binaries/brochure-server-<target-triple>) is staged too as
+        # the fallback if packaging ever switches to --onefile.
+        run: |
+          triple="$(rustc -vV | sed -n 's/^host: //p')"
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          dest="desktop/src-tauri/binaries/brochure-server-${triple}${ext}"
+          if [ ! -f "$dest" ]; then
+            src=""
+            for dir in packaging/dist-sidecar packaging/dist dist desktop/src-tauri/binaries; do
+              if [ -d "$dir" ]; then
+                src="$(find "$dir" -maxdepth 2 -type f \
+                  \( -name "brochure-server${ext}" -o -name "brochure-server-*${ext}" \) \
+                  | head -n 1)"
+                [ -n "$src" ] && break
+              fi
+            done
+            if [ -z "$src" ]; then
+              echo "::error::packaging/build_sidecar.py did not produce brochure-server${ext} in packaging/dist-sidecar (or packaging/dist, dist, desktop/src-tauri/binaries)."
+              exit 1
+            fi
+            mkdir -p desktop/src-tauri/binaries
+            cp "$src" "$dest"
+            echo "Staged sidecar: $src -> $dest"
+          else
+            echo "Sidecar already staged: $dest"
+          fi
+          chmod +x "$dest" || true
+          ls -lh "$dest"
+          # Bundle the whole onedir sidecar folder as a Tauri resource
+          # (resources/sidecar -> <resource-dir>/sidecar). The frozen
+          # executable is useless without its _internal/ neighbour.
+          rm -rf desktop/src-tauri/resources/sidecar
+          mkdir -p desktop/src-tauri/resources/sidecar
+          frozen_dir="$(dirname "${src:-$dest}")"
+          cp "${src:-$dest}" "desktop/src-tauri/resources/sidecar/brochure-server${ext}"
+          if [ -d "$frozen_dir/_internal" ]; then
+            cp -R "$frozen_dir/_internal" desktop/src-tauri/resources/sidecar/_internal
+            echo "Bundled onedir _internal/ from $frozen_dir"
+          else
+            echo "No _internal/ next to the sidecar (onefile build?); externalBin copy will be used."
+          fi
+          chmod +x "desktop/src-tauri/resources/sidecar/brochure-server${ext}" || true
+          du -sh desktop/src-tauri/resources/sidecar
+          # Smoke-test the original frozen executable (with _internal/
+          # beside it), never a lone staged copy.
+          echo "SIDECAR_PATH=${src:-$dest}" >> "$GITHUB_ENV"
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: Build installer (Tauri)
+        working-directory: desktop
+        env:
+          # Ad-hoc signing on macOS; ignored on Windows/Linux. Real
+          # Developer ID signing/notarization is a later, paid step.
+          APPLE_SIGNING_IDENTITY: "-"
+        run: npx tauri build
+
+      - name: List built bundles
+        run: find desktop/src-tauri/target/release/bundle -type f -exec ls -lh {} \;
+
+      # Tauri names bundles after productName+version+arch (e.g.
+      # "Property Brochure_3.0.0_x64-setup.exe"); the download page links
+      # PropertyBrochure-* names. Rename the installer file(s) to the
+      # promised names and upload ONLY those -- never the whole bundle
+      # tree (which contains .app internals, sidecar and Chromium).
+      - name: Rename installers to promised PropertyBrochure-* names
+        run: |
+          mkdir -p dist-installers
+          bundle=desktop/src-tauri/target/release/bundle
+          case "${{ matrix.label }}" in
+            windows-x64)
+              src="$(find "$bundle" -type f -name '*-setup.exe' | head -n 1)"
+              [ -n "$src" ] || { echo "::error::no NSIS setup .exe in $bundle"; exit 1; }
+              cp "$src" dist-installers/PropertyBrochure-windows-setup.exe ;;
+            macos-intel)
+              src="$(find "$bundle" -type f -name '*.dmg' | head -n 1)"
+              [ -n "$src" ] || { echo "::error::no .dmg in $bundle"; exit 1; }
+              cp "$src" dist-installers/PropertyBrochure-macos-intel.dmg ;;
+            macos-apple-silicon)
+              src="$(find "$bundle" -type f -name '*.dmg' | head -n 1)"
+              [ -n "$src" ] || { echo "::error::no .dmg in $bundle"; exit 1; }
+              cp "$src" dist-installers/PropertyBrochure-macos-apple-silicon.dmg ;;
+            linux-x64)
+              img="$(find "$bundle" -type f -name '*.AppImage' | head -n 1)"
+              deb="$(find "$bundle" -type f -name '*.deb' | head -n 1)"
+              [ -n "$img" ] || { echo "::error::no .AppImage in $bundle"; exit 1; }
+              [ -n "$deb" ] || { echo "::error::no .deb in $bundle"; exit 1; }
+              cp "$img" dist-installers/PropertyBrochure-linux.AppImage
+              cp "$deb" dist-installers/PropertyBrochure-linux.deb ;;
+            *)
+              echo "::error::unknown matrix label ${{ matrix.label }}"; exit 1 ;;
+          esac
+          ls -lh dist-installers
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: property-brochure-${{ matrix.label }}
+          path: dist-installers/*
+          if-no-files-found: error
+          retention-days: 30
+
+      # Runs after the upload on purpose: if the frozen sidecar is broken
+      # the job goes red (so it gets fixed) but the installers are still
+      # downloadable for inspection.
+      - name: Smoke-test frozen sidecar
+        run: python desktop/scripts/smoke_sidecar.py --sidecar "$SIDECAR_PATH"
+
+  android:
+    name: android-apk
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Restore binary assets (fonts, icons, thumbnails, OCR data)
+        # Binary assets are stored base64-encoded under assets/ (the
+        # publishing snapshot only carries UTF-8); reconstruct the
+        # original files byte-for-byte, checksum-verified.
+        run: python3 packaging/restore_binary_assets.py
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend (bundled into the APK)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: actions/setup-android@v4
+
+      - name: Install Android build-tools 34 / platform 34
+        run: sdkmanager "build-tools;34.0.0" "platforms;android-34"
+
+      # The original release.keystore is missing, so CI builds the
+      # documented TEST-signed APK (throwaway key OUTSIDE the repo, in
+      # $RUNNER_TEMP). It will not install over an older copy; the
+      # download page and docs say uninstall-first. When the original
+      # keystore is provided via secrets, switch this step to it.
+      - name: Build Android APK (test-signed, uninstall-first)
+        env:
+          ALLOW_TEST_KEYSTORE: "1"
+          BROCHURES_KEYSTORE: ${{ runner.temp }}/brochures-test.keystore
+          BROCHURES_KEYSTORE_PASS_FILE: ${{ runner.temp }}/brochures-test-pass.txt
+        run: |
+          export ANDROID_SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
+          bash mobile/android/build-apk.sh
+          test -f mobile/brochure-generator-TEST.apk
+          mkdir -p dist-installers
+          cp mobile/brochure-generator-TEST.apk \
+            dist-installers/PropertyBrochure-android.apk
+          ls -lh dist-installers
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: property-brochure-android
+          path: dist-installers/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    # Publish whatever built (Windows first): a failed macOS/Linux leg
+    # must not block Waleed's direct Windows download link.
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    needs: [build, android]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: property-brochure-*
+          merge-multiple: true
+          path: release-assets
+
+      # Defence in depth: even if an artifact ever contains bundle
+      # internals again, only installer files reach the release.
+      - name: Keep installer files only
+        run: |
+          mkdir -p release-upload
+          find release-assets -type f \( -name '*.exe' -o -name '*.dmg' \
+            -o -name '*.AppImage' -o -name '*.deb' -o -name '*.apk' \) \
+            -exec cp {} release-upload/ \;
+          echo "Release assets:"
+          ls -lh release-upload
+          count="$(find release-upload -type f | wc -l)"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no installer files (.exe/.dmg/.AppImage/.deb/.apk) found"
+            exit 1
+          fi
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes="Property Brochure ${TAG} -- installable app for Windows (.exe), macOS (.dmg, Apple Silicon), Linux (AppImage/.deb) and Android (.apk, connects to the PC app).
+
+          These installers are not code-signed yet, so Windows SmartScreen / macOS Gatekeeper will warn on first launch. On Windows choose 'More info' -> 'Run anyway'; on macOS right-click the app -> Open. The Android APK is test-signed (original release key missing): uninstall any older copy first, then install. Your data stays on your own computer."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            find release-assets -type f -print0 | xargs -0 \
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            find release-assets -type f -print0 | xargs -0 \
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --title "Property Brochure ${TAG}" --notes "$notes"
+          fi
