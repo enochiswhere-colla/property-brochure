@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
-title Stop Brochure Generator
+title Stop Brochures
 
-echo Stopping Brochure Generator...
+echo Stopping Brochures...
 
 rem --- Safety: only stop a process that is verifiably THIS app. -------
 rem A process is ours only if its command line / executable path shows
@@ -27,14 +27,14 @@ if not defined FOUND (
 )
 
 if defined FOUND (
-  echo Brochure Generator has stopped.
+  echo Brochures has stopped.
 ) else if defined FOREIGN (
   echo Something else is using port 8000 ^(process !FOREIGN!^), but it is
-  echo not Brochure Generator, so it was NOT stopped.
-  echo If Brochure Generator is running from another folder, stop it
+  echo not Brochures, so it was NOT stopped.
+  echo If Brochures is running from another folder, stop it
   echo from that folder's stop-windows.bat, or press Ctrl+C in its window.
 ) else (
-  echo Brochure Generator does not seem to be running.
+  echo Brochures does not seem to be running.
   echo ^(Nothing of ours is listening on port 8000.^)
 )
 echo.
@@ -52,7 +52,7 @@ echo "!CMDLINE!" | findstr /i /c:"%CD%" >nul && goto :ours
 echo "!CMDLINE!" | findstr /i /c:"backend\.venv\Scripts\python" >nul && goto :ours
 goto :foreign
 :ours
-echo Found Brochure Generator ^(process %~1^). Stopping...
+echo Found Brochures ^(process %~1^). Stopping...
 taskkill /PID %~1 /F >nul 2>nul
 set "FOUND=1"
 goto :eof

@@ -156,7 +156,10 @@ function renderSmart() {
 }
 
 describe('SmartAddBox', () => {
-  it('shows the blocked notice instantly for each blocked site, no Continue', () => {
+  it('searches first, then shows the blocked notice for each blocked site', async () => {
+    apiMock.mockRejectedValue(Object.assign(
+      new Error('This site blocks direct reading'),
+      {code: 'access_restricted'}));
     const {box, onRoute, onAlternative, onBlockedLink} = renderSmart();
     for (const [link, site] of [
       ['https://www.zameen.com/Property/x.html', 'Zameen'],
@@ -165,10 +168,19 @@ describe('SmartAddBox', () => {
       ['https://propertyonline.pk/listing/1', 'PropertyOnline'],
     ]) {
       fireEvent.change(box, {target: {value: link}});
-      const notice = screen.getByTestId('blocked-link-notice');
+      // No refusal before searching; Read is pressable.
+      expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
+      const read = screen.getByRole('button', {name: 'Read this'});
+      expect(read).not.toBeDisabled();
+      fireEvent.click(read);
+      const searching = await screen.findByTestId('searching-link-notice');
+      expect(searching.textContent).toContain('Searching');
+      expect(searching.textContent).toContain(site);
+      expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
+      const notice = await screen.findByTestId('blocked-link-notice',
+        {}, {timeout: 4000});
       expect(notice.textContent).toContain(`${site} blocks direct reading`);
-      expect(notice.textContent).toContain('waiting will not help');
-      expect(screen.getByRole('button', {name: 'Read this'})).toBeDisabled();
+      expect(notice.textContent).toContain('We searched and checked');
     }
     expect(onRoute).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', {name: /Send the open page/}));
@@ -251,30 +263,46 @@ describe('SmartAddBox', () => {
     expect(screen.getByText(/cannot be read here/)).toBeInTheDocument();
   });
 
-  it('blocked notice is in Urdu when Urdu is selected', () => {
+  it('searching then blocked notice, in Urdu when Urdu is selected', async () => {
+    apiMock.mockRejectedValue(Object.assign(
+      new Error('This site blocks direct reading'),
+      {code: 'access_restricted'}));
     applyLang('ur');
     useStore.setState({lang: 'ur'});
     render(<SmartAddBox onRoute={vi.fn()} onFiles={vi.fn()}
       onAlternative={vi.fn()} />);
     const box = screen.getByLabelText('پراپرٹی شامل کریں');
     fireEvent.change(box, {target: {value: 'https://www.zameen.com/Property/x.html'}});
-    expect(screen.getByTestId('blocked-link-notice').textContent)
-      .toContain('براہ راست پڑھنے نہیں دیتا');
+    expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'یہ پڑھیں'}));
+    expect((await screen.findByTestId('searching-link-notice')).textContent)
+      .toContain('تلاش');
+    const notice = await screen.findByTestId('blocked-link-notice',
+      {}, {timeout: 4000});
+    expect(notice.textContent).toContain('براہ راست پڑھنے نہیں دیتا');
     expect(screen.getByRole('button', {name: /کھلا صفحہ بھیجیں/})).toBeInTheDocument();
   });
 });
 
 describe('PropertyLinkBox blocked link', () => {
-  it('notice appears on entry, Start disabled, one-tap jumps work', () => {
+  it('Start searches first, then blocked notice, one-tap jumps work', async () => {
+    apiMock.mockRejectedValue(Object.assign(
+      new Error('This site blocks direct reading'),
+      {code: 'access_restricted'}));
     const onStart = vi.fn(); const onAlternative = vi.fn();
     render(<PropertyLinkBox onStart={onStart} onAlternative={onAlternative} />);
     const input = screen.getByLabelText(/Paste property link/);
     fireEvent.change(input, {target: {value: 'https://www.graana.com/property/1'}});
-    expect(screen.getByTestId('blocked-link-notice').textContent)
-      .toContain('Graana blocks direct reading');
+    expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
     expect(screen.queryByText(/Link looks good/)).not.toBeInTheDocument();
-    expect(screen.getByRole('button', {name: /Start/})).toBeDisabled();
+    expect(screen.getByRole('button', {name: /Start/})).not.toBeDisabled();
     fireEvent.keyDown(input, {key: 'Enter'});
+    const searching = await screen.findByTestId('searching-link-notice');
+    expect(searching.textContent).toContain('Searching');
+    expect(searching.textContent).toContain('Graana');
+    const notice = await screen.findByTestId('blocked-link-notice',
+      {}, {timeout: 4000});
+    expect(notice.textContent).toContain('Graana blocks direct reading');
     expect(onStart).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', {name: /Send the open page/}));
     expect(onAlternative).toHaveBeenCalledWith('bookmarklet');
@@ -413,6 +441,10 @@ describe('Create page smart box integration', () => {
     apiMock.mockImplementation(async (path: string) => {
       if (path === '/profiles' || path === '/templates') return [];
       if (path === '/extract/paste') return {property};
+      if (path === '/extract/url') {
+        throw Object.assign(new Error('This site blocks direct reading'),
+          {code: 'access_restricted'});
+      }
       return property;
     });
     const qc = new QueryClient({defaultOptions: {queries: {retry: false}}});
@@ -422,14 +454,18 @@ describe('Create page smart box integration', () => {
       </QueryClientProvider>);
   }
 
-  it('blocked link: instant notice, no server call, paste-text jump returns to the smart box', async () => {
+  it('blocked link: searching first, then notice; paste-text jump returns to the smart box', async () => {
     renderCreate();
     const box = screen.getByLabelText('Add a property') as HTMLTextAreaElement;
     fireEvent.change(box,
       {target: {value: 'https://www.zameen.com/Property/x-1.html'}});
-    expect(screen.getByTestId('blocked-link-notice')).toBeInTheDocument();
-    expect(apiMock.mock.calls.some(([p]) => p === '/extract/url')).toBe(false);
-    const notice = screen.getByTestId('blocked-link-notice');
+    expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'Read this'}));
+    expect(await screen.findByTestId('searching-link-notice'))
+      .toBeInTheDocument();
+    expect(apiMock.mock.calls.some(([p]) => p === '/extract/url')).toBe(true);
+    const notice = await screen.findByTestId('blocked-link-notice',
+      {}, {timeout: 4000});
     fireEvent.click([...notice.querySelectorAll('button')]
       .find((b) => b.textContent?.includes('Paste the listing text'))!);
     // No duplicate paste box underneath: the same smart box is focused
@@ -461,7 +497,9 @@ describe('smart i18n keys', () => {
   it('every new key exists in English and Urdu', () => {
     const en = resources.en.translation as any;
     const ur = resources.ur.translation as any;
-    for (const k of ['blockedLinkTitle', 'blockedLinkBody', 'blockedUseSendOpen',
+    for (const k of ['blockedLinkTitle', 'blockedLinkBody', 'searchingLinkTitle',
+      'searchingLinkBody', 'searchingBtn', 'searchingLinkFailed',
+      'blockedUseSendOpen',
       'blockedUsePasteText', 'blockedUseUpload', 'blockedUseScreenshot',
       'smartTitle', 'smartHelp', 'smartPlaceholder', 'smartDetectedLink',
       'smartDetectedText', 'smartDetectedHtml', 'smartDetectedCapture',

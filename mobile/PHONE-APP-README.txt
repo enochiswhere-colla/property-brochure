@@ -5,7 +5,7 @@ Keep the computer on, phone and computer on the same Wi-Fi, and type the
 address the computer shows (like 192.168.1.10:8000) when the app asks.
 The small "PC" button in the corner reopens the address screen any time.
 
-Which file: from a release it is PropertyBrochure-android.apk; inside a
+Which file: from a release it is Brochures-android.apk; inside a
 source package it may be mobile/brochure-generator.apk. Same app.
 
 IMPORTANT — installing over an old copy: the current APK is signed with a

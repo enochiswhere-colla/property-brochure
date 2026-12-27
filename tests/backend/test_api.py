@@ -193,13 +193,16 @@ def test_image_validation_and_transform(client, org_a):
     r = client.post(f"/api/properties/{prop['id']}/images", headers=ha,
                     files=[("files", ("a.png", png_bytes(size=(400, 300)), "image/png")),
                            ("files", ("b.png", png_bytes(size=(400, 300)), "image/png"))])
-    imgs = r.json()["images"]; assert len(imgs) == 2
+    # Agent B PHOTOS: near-duplicates are deduped (sharpest copy kept),
+    # not kept twice with a warning.
+    imgs = r.json()["images"]; assert len(imgs) == 1
+    assert r.json()["duplicates"] == 1
     assert any("Low resolution" in w for w in imgs[0]["warnings"])
-    assert any("duplicate" in w.lower() for w in imgs[1]["warnings"])
+    assert any("duplicate" in w.lower() for w in imgs[0]["warnings"])
     r = client.post(f"/api/images/{imgs[0]['id']}/transform", headers=ha, json={"rotate": 90})
     assert r.json()["width"] == 300 and r.json()["height"] == 400
     r = client.post("/api/images/reorder", headers=ha,
-                    json={"property_id": prop["id"], "ordered_ids": [imgs[1]["id"], imgs[0]["id"]]})
+                    json={"property_id": prop["id"], "ordered_ids": [imgs[0]["id"]]})
     assert r.status_code == 200
 
 # ---------- brochure PDF smoke ----------

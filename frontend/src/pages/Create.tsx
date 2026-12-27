@@ -3,11 +3,12 @@ import {useForm} from 'react-hook-form';import {zodResolver} from '@hookform/res
 import {DndContext,closestCenter} from '@dnd-kit/core';import {SortableContext,useSortable,rectSortingStrategy,arrayMove} from '@dnd-kit/sortable';import {CSS} from '@dnd-kit/utilities';
 import Cropper from 'react-easy-crop';import {motion,useReducedMotion} from 'framer-motion';
 import {Upload,PencilLine,Bookmark,ScanText,Check,X,Star,Trash2,RotateCw,Crop,Camera,Download,Share2,MessageCircle,ChevronUp,ChevronDown,GripVertical,Sparkles,RefreshCw,Loader2,AlertTriangle} from 'lucide-react';
-import {api,errToast,pollJob} from '../lib/api';import {useStore,draftDb} from '../lib/store';import {asArray,fieldVal,downloadBlob,fmtNum} from '../lib/utils';import {Modal,Skeleton,Empty} from '../components/ui';
+import {api,errToast,pollJob,uploadWithProgress} from '../lib/api';import {useStore,draftDb} from '../lib/store';import {asArray,fieldVal,downloadBlob,fmtNum} from '../lib/utils';import {Modal,Skeleton,Empty} from '../components/ui';
 import {ContactControls,ProfileHint,defaultContactVisibility,normalizeContactVisibility,normalizeQrTarget} from '../components/contact';
 import {TemplatePicker,PropertyStylePreview} from '../components/setup';
 import {normalizeTemplates,validatePropertyLink,DEFAULT_TEMPLATE_ID} from '../lib/setup';
 import {SlideViewer} from '../components/slides';
+import {brochureRenderKey} from '../lib/render-key';
 import {AuthImg,useAuthImageUrl} from '../components/authimg';
 import {ExtractionResultPanel,BookmarkletPanel,ImportSummary,type AlternativeKind,type ImportFixKind} from '../components/extraction';
 import {SmartAddBox,type SmartRoute} from '../components/smartadd';
@@ -16,7 +17,9 @@ import {AiCleanCard,BrochureCleanToggle,ImageCleanPanel,emptyCleanState,type Cle
 import {CheckerSection,CheckerStatusChip,ReplaceOriginalPanel,TeachLogoPanel} from '../components/checker';
 import {filterImages,type CheckerFilter} from '../lib/checker';
 import {ScreenshotOcrPanel} from '../components/ocr';
-import {normalizeExtraction,failureMeta,canGoToStep,mapLegacyStep,CREATE_STEPS,draftKeyFor,initialEditColorsFont,parseImageUploadResult,captureRequest,parseCapture,validateCaptureMessage,peekQueuedCapture,takeQueuedCapture,CAPTURE_QUEUED_EVENT,fieldStateCounts,flaggedCount,cleanDisplayUrl,parseManualPrice,parseManualPositive,parseManualCount,splitManualList,classifySmartFile,type Capture} from '../lib/repair';
+import {RoomLabelSelect} from '../components/photos';
+import type {ScreenshotSubmission} from '../lib/photos';
+import {normalizeExtraction,failureMeta,canGoToStep,mapLegacyStep,CREATE_STEPS,draftKeyFor,initialEditColorsFont,parseImageUploadResult,captureRequest,parseCapture,validateCaptureMessage,peekQueuedCapture,takeQueuedCapture,CAPTURE_QUEUED_EVENT,fieldStateCounts,flaggedCount,cleanDisplayUrl,parseManualPrice,parseManualPositive,parseManualCount,splitManualList,classifySmartFile,jobStageKey,type Capture} from '../lib/repair';
 
 // Four plain steps: Add property → Check details → Choose design → Download.
 // Check details holds the field checks, the photos (with logo cleaning) and
@@ -41,23 +44,28 @@ function SortableImg({img,children}:{img:any;children:React.ReactNode}){const{at
  return(<div ref={setNodeRef} style={{transform:CSS.Transform.toString(transform),transition}} className="card !p-3">
  <button {...attributes} {...listeners} aria-label={useTranslation().t('dragReorder')} className="min-h-[44px] min-w-[44px] grid place-items-center text-slate-400 cursor-grab"><GripVertical/></button>{children}</div>)}
 
-function BusyBanner({label,job,onCancel}:{label:string;job:any;onCancel?:()=>void}){const{t}=useTranslation();
- return(<div className="card mt-3" role="status" aria-live="polite">
-  <p className="font-bold flex items-center gap-2"><Loader2 size={18} className="animate-spin" aria-hidden/>{label}{job?.message?` — ${job.message}`:''}</p>
-  <div className="h-2.5 rounded bg-slate-200 dark:bg-slate-700 mt-2" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={job&&job.progress?Math.min(100,job.progress):undefined} aria-label={label}>
-  <div className={`h-full rounded bg-brand-600 transition-all ${job?'':'animate-pulse'}`} style={{width:`${job&&job.progress?Math.min(100,job.progress):45}%`}}/></div>
-  <p className="text-xs text-slate-500 mt-1.5">{t('jobProgress')}</p>
+export function BusyBanner({label,job,onCancel,uploadPct}:{label:string;job:any;onCancel?:()=>void;uploadPct?:number|null}){const{t}=useTranslation();const uiLang=useStore(s=>s.lang);
+ const stage=job?t(jobStageKey(job.message||'',job.progress||0)):'';
+ const pct=uploadPct!=null?uploadPct:(job?.progress?Math.min(100,Math.round(job.progress)):null);
+ return(<div className="card mt-3" role="status" aria-live="polite" data-testid="job-progress">
+  <p className="font-bold flex items-center gap-2"><Loader2 size={18} className="animate-spin" aria-hidden/>{label}{stage?` — ${stage}`:''}{pct!=null?` (${fmtNum(pct,uiLang)}%)`:''}</p>
+  <div className="h-2.5 rounded bg-slate-200 dark:bg-slate-700 mt-2" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct??undefined} aria-label={label}>
+  {pct!=null?<div className="h-full rounded bg-brand-600 transition-all" style={{width:`${pct}%`}}/>
+   :<div className="h-full w-full rounded bg-brand-600/60 animate-pulse"/>}</div>
+  {job?.status==='queued'&&job?.queue_position>0
+   ?<p className="text-xs text-slate-500 mt-1.5">{t('queuePosition',{n:fmtNum(job.queue_position,uiLang)})}</p>
+   :<p className="text-xs text-slate-500 mt-1.5">{uploadPct!=null?t('uploadingPercent',{percent:fmtNum(uploadPct,uiLang)}):t('jobProgress')}</p>}
   {job?.id&&onCancel&&<button className="btn2 mt-2" onClick={onCancel}>{t('cancelJob')}</button>}</div>)}
 
 export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s.toast);const online=useStore(s=>s.online);const user=useStore(s=>s.user);const uiLang=useStore(s=>s.lang);const reduce=useReducedMotion();const draftKey=draftKeyFor(user);
  const[sp]=useSearchParams();const[step,setStep]=useState(0);const[tab,setTab]=useState(['upload','manual','bookmarklet','screenshot'].includes(sp.get('mode')||'')?sp.get('mode')!:'');const[url,setUrl]=useState(localStorage.getItem('app_shared_url')||'');
- const[paste,setPaste]=useState('');const[pasteKind,setPasteKind]=useState<'text'|'html'>('text');const[uploadDrag,setUploadDrag]=useState(false);const[busy,setBusy]=useState('');const[job,setJob]=useState<any>(null);const[meta,setMeta]=useState<any>(null);const[failure,setFailure]=useState<any>(null);const[imageErrors,setImageErrors]=useState<string[]>([]);const[uploadName,setUploadName]=useState('');const[editCustom,setEditCustom]=useState({colors:false,font:false});const busyRef=useRef('');const renderedKeyRef=useRef('');const captureIdsRef=useRef<Set<string>>(new Set());const captureStartedRef=useRef(false);const[capturePhotoFailures,setCapturePhotoFailures]=useState<any[]>([]);const[pendingScreenshots,setPendingScreenshots]=useState<File[]>([]);
- const[property,setProperty]=useState<any>(null);const[attested,setAttested]=useState(false);
+ const[paste,setPaste]=useState('');const[pasteKind,setPasteKind]=useState<'text'|'html'>('text');const[uploadDrag,setUploadDrag]=useState(false);const[busy,setBusy]=useState('');const[job,setJob]=useState<any>(null);const[meta,setMeta]=useState<any>(null);const[failure,setFailure]=useState<any>(null);const[imageErrors,setImageErrors]=useState<string[]>([]);const[uploadName,setUploadName]=useState('');const[editCustom,setEditCustom]=useState({colors:false,font:false});const busyRef=useRef('');const[uploadPct,setUploadPct]=useState<number|null>(null);const genRef=useRef(0);const runGenRef=useRef(0);const previewSeqRef=useRef(0);const renderedKeyRef=useRef('');const previewHashRef=useRef('');const captureIdsRef=useRef<Set<string>>(new Set());const captureStartedRef=useRef(false);const[capturePhotoFailures,setCapturePhotoFailures]=useState<any[]>([]);const[pendingScreenshots,setPendingScreenshots]=useState<File[]>([]);
+ const[property,setProperty]=useState<any>(null);const[attested,setAttested]=useState(false);const[mergeMode,setMergeMode]=useState(false);const[mergeReport,setMergeReport]=useState<any>(null);
  const[profileId,setProfileId]=useState<any>('');const[templateId,setTemplateId]=useState(localStorage.getItem('app_template')||'');
  const[layout,setLayout]=useState('a4');const[lang,setLang]=useState('en');const[changes,setChanges]=useState<any[]>([]);const[selChanges,setSelChanges]=useState<string[]>([]);
  const[sourceCredit,setSourceCredit]=useState(true);const[brochure,setBrochure]=useState<any>(null);const[pages,setPages]=useState<any[]>([]);const[photoWarnings,setPhotoWarnings]=useState<any[]|null>(null);
  const[blocks,setBlocks]=useState<string[]>(BLOCKS);const[edit,setEdit]=useState<any>(DEFAULT_EDIT);
- const[autoCleanAll,setAutoCleanAll]=useState(true);const[cleanState,setCleanState]=useState<CleanUiState>(emptyCleanState());
+ const[autoCleanAll,setAutoCleanAll]=useState(true);const[cleanRightsAck,setCleanRightsAck]=useState(false);const[cleanState,setCleanState]=useState<CleanUiState>(emptyCleanState());
  const[previewVersion,setPreviewVersion]=useState(0);const pendingStyleRef=useRef<any>(null);const autoPreviewRef=useRef('');
  const[checkerFilter,setCheckerFilter]=useState<CheckerFilter>('all');const[enhancePhotos,setEnhancePhotos]=useState(false);const[enhanceNote,setEnhanceNote]=useState('');
  const[cropImg,setCropImg]=useState<any>(null);const[crop,setCrop]=useState({x:0,y:0});const[zoom,setZoom]=useState(1);const[cropArea,setCropArea]=useState<any>(null);
@@ -79,26 +87,50 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
  useEffect(()=>{draftDb.load(draftKey).then(async d=>{if(captureStartedRef.current)return;if(d?.property?.id){try{const fresh=await api('/properties/'+d.property.id);d={...d,property:fresh}}catch(e:any){if(e?.status===404){await draftDb.clear(draftKey);return}}}if(d?.property){setProperty(d.property);setAttested(!!d.attested);setMeta(d.meta||normalizeExtraction(d.property,d.method||''));const s=mapLegacyStep(d.step||1);setStep(canGoToStep(s,true,!!d.attested)?s:1);if(d.templateId)setTemplateId(d.templateId);setLayout(d.layout||'a4');setLang(d.lang||uiLang||'en');if(d.profileId)setProfileId(d.profileId);if(d.brochureId)setBrochure({id:d.brochureId});if(d.changes)setChanges(d.changes);if(d.selChanges)setSelChanges(d.selChanges);if(d.sourceCredit!=null)setSourceCredit(d.sourceCredit);if(d.editCustom)setEditCustom(d.editCustom);if(d.autoCleanAll!=null)setAutoCleanAll(d.autoCleanAll);if(d.enhancePhotos!=null)setEnhancePhotos(d.enhancePhotos);if(d.cleanState)setCleanState({...d.cleanState,unavailable:false});if(d.edit)setEdit({...DEFAULT_EDIT,...d.edit,contact_visibility:normalizeContactVisibility(d.edit.contact_visibility),qr_target:normalizeQrTarget(d.edit.qr_target),footer_override:d.edit.footer_override??d.edit.footer??'',tagline_override:d.edit.tagline_override??''});if(d.blocks)setBlocks(d.blocks)}})},[draftKey]); // eslint-disable-line
  useEffect(()=>{if(property)draftDb.save(draftKey,{step,property,templateId,layout,lang,edit,blocks,attested,meta,profileId,brochureId:brochure?.id||null,changes,selChanges,sourceCredit,editCustom,autoCleanAll,cleanState,enhancePhotos})},[draftKey,step,property,templateId,layout,lang,edit,blocks,attested,meta,profileId,brochure?.id,changes,selChanges,sourceCredit,editCustom,autoCleanAll,cleanState,enhancePhotos]);
  const manual=useForm({resolver:zodResolver(manualSchema),defaultValues:{} as any});
- const run=async(label:string,fn:()=>Promise<void>,extract?:{method:string;url?:string})=>{if(busyRef.current)return;busyRef.current=label;setBusy(label);try{await fn()}catch(e){if(extract)setFailure(failureMeta(e,extract.method,extract.url||url));errToast(e)}finally{busyRef.current='';setBusy('');setJob(null)}};
+ const run=async(label:string,fn:()=>Promise<void>,extract?:{method:string;url?:string})=>{if(busyRef.current)return;busyRef.current=label;runGenRef.current=genRef.current;setBusy(label);try{await fn()}catch(e:any){if(e?.code==='cancelled'){toast(t('cancelledJob'),'info')}else{if(extract)setFailure(failureMeta(e,extract.method,extract.url||url));errToast(e)}}finally{busyRef.current='';setBusy('');setJob(null);setUploadPct(null)}};
+ // Background-job responses ({job_id}) and direct responses (older
+ // server) both land here; polling shows real progress + Cancel.
+ const jobResult=async(d:any)=>{if(!d?.job_id)return d;setJob({id:d.job_id,status:d.status||'queued',queue_position:d.queue_position,progress:0});const j=await pollJob(d.job_id,setJob);return j.result&&Object.keys(j.result).length?j.result:j};
  const freshEdit=()=>{const tplNow=templateList.find(x=>x.id===templateId)||templateList[0];const prof=profileList.find((x:any)=>String(x.id)===String(profileId))||profileList[0];const cf=initialEditColorsFont(tplNow,prof);return{...DEFAULT_EDIT,contact_visibility:defaultContactVisibility(),colors:cf.colors,font:cf.font}};
- const gotProperty=(p:any,method='')=>{const prop=p?.property||p;const m=normalizeExtraction(p,method);setProperty(prop);setMeta(m);setFailure(null);setAttested(false);setBrochure(null);setPages([]);setPhotoWarnings(null);renderedKeyRef.current='';setChanges([]);setSelChanges([]);setBlocks(BLOCKS);setEditCustom({colors:false,font:false});setEdit(freshEdit());setSourceCredit(true);setImageErrors([]);setAutoCleanAll(true);setCleanState(emptyCleanState());setStep(1);toast(t('saved'),'ok')};
- const discardDraft=async()=>{if(!confirm(t('discardDraftConfirm')))return;await draftDb.clear(draftKey);await draftDb.clear('create_draft');localStorage.removeItem('app_shared_url');setProperty(null);setMeta(null);setFailure(null);setAttested(false);setBrochure(null);setPages([]);setPhotoWarnings(null);setChanges([]);setSelChanges([]);setBlocks(BLOCKS);setEdit(freshEdit());setEditCustom({colors:false,font:false});setAutoCleanAll(true);setCleanState(emptyCleanState());setCapturePhotoFailures([]);captureStartedRef.current=false;setUrl('');setPaste('');setImageErrors([]);setCheckerFilter('all');setEnhancePhotos(false);setEnhanceNote('');setPendingScreenshots([]);manual.reset();setStep(0);setTab('')};
+ const gotProperty=(p:any,method='')=>{if(runGenRef.current!==genRef.current)return;const prop=p?.property||p;const m=normalizeExtraction(p,method);
+  // Merging into the open property: keep attestation, design and edits;
+  // only the details/photos changed. Show the plain merge report.
+  if(mergeMode&&property?.id&&prop?.id===property.id){setProperty(prop);setMeta(m);setFailure(null);setMergeReport(prop.merge_report||p?.merge_report||null);setMergeMode(false);setPages([]);renderedKeyRef.current='';setStep(1);toast(t('mergeDone'),'ok');return}
+  setMergeReport(null);setProperty(prop);setMeta(m);setFailure(null);setAttested(false);setBrochure(null);setPages([]);setPhotoWarnings(null);renderedKeyRef.current='';setChanges([]);setSelChanges([]);setBlocks(BLOCKS);setEditCustom({colors:false,font:false});setEdit(freshEdit());setSourceCredit(true);setImageErrors([]);setAutoCleanAll(true);setCleanRightsAck(false);setCleanState(emptyCleanState());setStep(1);toast(t('saved'),'ok')};
+ const discardDraft=async()=>{if(busyRef.current)return;if(!confirm(t('discardDraftConfirm')))return;genRef.current++;previewSeqRef.current++;await draftDb.clear(draftKey);await draftDb.clear('create_draft');localStorage.removeItem('app_shared_url');setProperty(null);setMeta(null);setFailure(null);setAttested(false);setBrochure(null);setPages([]);setPhotoWarnings(null);setChanges([]);setSelChanges([]);setBlocks(BLOCKS);setEdit(freshEdit());setEditCustom({colors:false,font:false});setAutoCleanAll(true);setCleanRightsAck(false);setCleanState(emptyCleanState());setCapturePhotoFailures([]);captureStartedRef.current=false;setUrl('');setPaste('');setImageErrors([]);setCheckerFilter('all');setEnhancePhotos(false);setEnhanceNote('');setPendingScreenshots([]);manual.reset();setMergeMode(false);setMergeReport(null);setStep(0);setTab('')};
  const extractUrl=(link?:string)=>run('extract',async()=>{const check=validatePropertyLink(link||url);
    if(!check.ok)throw new Error(t(check.error==='notHttp'?'linkNotHttp':check.error==='empty'?'linkEmpty':'linkInvalid'));
    setUrl(check.url);localStorage.removeItem('app_shared_url');
-   const d=await api('/extract/url',{method:'POST',body:JSON.stringify({url:check.url})});
-   if(d.property)return gotProperty(d,'url');const j=await pollJob(d.job_id,setJob);const p=await api('/properties/'+j.property_id);gotProperty({...p,extraction:j.extraction||p.extraction},'url')},{method:'url',url:link||url});
- const doPaste=(content?:string,kind?:'text'|'html')=>run('paste',async()=>gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:content??paste,kind:kind??pasteKind,source_url:url||undefined})}),'paste'),{method:'paste',url});
+   const d=await api('/extract/url',{method:'POST',body:JSON.stringify({url:check.url,merge_into_property_id:mergeMode?property?.id:undefined})});
+   if(d.property)return gotProperty(d,'url');const j=await pollJob(d.job_id,setJob);const p=await api('/properties/'+j.property_id);gotProperty({property:{...p,merge_report:j.result?.merge_report||j.merge_report||p.merge_report},extraction:j.extraction||p.extraction},'url')},{method:'url',url:link||url});
+ const doPaste=(content?:string,kind?:'text'|'html')=>run('paste',async()=>gotProperty(await jobResult(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:content??paste,kind:kind??pasteKind,source_url:url||undefined,merge_into_property_id:mergeMode?property?.id:undefined,background:true})})),'paste'),{method:'paste',url});
  // Several screenshots of one listing: each was read on-device; the server
  // parses each and merges the fields (first non-empty / longest
  // description), then Check details shows the merged result to verify.
- const doScreenshots=(texts:string[])=>run('paste',async()=>gotProperty(await api('/extract/screenshots',{method:'POST',body:JSON.stringify({ocr_texts:texts,source_url:url||undefined})}),'screenshot_ocr'),{method:'screenshot_ocr',url});
+ const doScreenshots=(texts:string[])=>run('paste',async()=>gotProperty(await jobResult(await api('/extract/screenshots',{method:'POST',body:JSON.stringify({ocr_texts:texts,source_url:url||undefined,merge_into_property_id:mergeMode?property?.id:undefined,background:true})})),'screenshot_ocr'),{method:'screenshot_ocr',url});
+ // Screenshots with their image files: words + the photos inside them.
+ // Reviewed crops are sent as bboxes (backend re-crops from the file);
+ // screenshots whose on-device detection failed are auto-detected
+ // server-side via auto_photo_indexes.
+ const doScreenshotsUpload=(items:ScreenshotSubmission[])=>run('paste',async()=>{
+   const fd=new FormData();
+   items.forEach(it=>fd.append('files',it.file));
+   fd.append('ocr_texts',JSON.stringify(items.map(it=>it.text)));
+   fd.append('ocr_boxes',JSON.stringify(items.map(it=>it.boxes||[])));
+   const accepted:any[]=[];const autoIdx:number[]=[];
+   items.forEach((it,idx)=>{if(it.acceptedCrops===null)autoIdx.push(idx);
+     else it.acceptedCrops.forEach(c=>accepted.push({screenshot_index:idx,bbox:c.bbox,confidence:c.confidence}))});
+   fd.append('accepted_crops',JSON.stringify(accepted));
+   fd.append('auto_photo_indexes',JSON.stringify(autoIdx));
+   if(url)fd.append('source_url',url);
+   if(mergeMode&&property?.id)fd.append('merge_into_property_id',property.id);
+   gotProperty(await api('/extract/screenshots-upload',{method:'POST',body:fd}),'screenshot_ocr')},{method:'screenshot_ocr',url});
  const uploadHtml=(f:File)=>{setUploadName(`${f.name} (${Math.round(f.size/1024)} KB)`);return run('html',async()=>{
    if(/\.json$/i.test(f.name)){let capture:Capture;
      try{capture=parseCapture(await f.text())}
      catch(e:any){throw new Error(t(e?.message==='captureEmpty'?'captureEmpty':'captureInvalidJson'))}
      return importCaptureInner(capture)}
-   const fd=new FormData();fd.append('file',f);if(url)fd.append('source_url',url);gotProperty(await api('/extract/upload-html',{method:'POST',body:fd}),'upload')},{method:'upload',url})};
+   const fd=new FormData();fd.append('file',f);if(url)fd.append('source_url',url);if(mergeMode&&property?.id)fd.append('merge_into_property_id',property.id);fd.append('background','true');setUploadPct(0);const d=await uploadWithProgress('/extract/upload-html',fd,setUploadPct);setUploadPct(null);gotProperty(await jobResult(d),'upload')},{method:'upload',url})};
  // One saved page at a time: extra dropped/chosen files are named in a
  // toast instead of being silently ignored.
  const uploadHtmlFiles=(files:File[])=>{if(!files.length)return;
@@ -107,15 +139,21 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    if(images.length&&!rest.length){setPendingScreenshots(images);setTab('screenshot');toast(t('smartImageRouted'),'info');return}
    if(rest.length>1)toast(t('uploadOneFileOnly'),'info');
    uploadHtml(rest[0])};
- const importCaptureInner=async(c:Capture)=>{captureStartedRef.current=true;setCapturePhotoFailures(c.photo_failures||[]);try{gotProperty(await api('/extract/capture',{method:'POST',body:JSON.stringify(captureRequest(c))}),'capture')}
+ const importCaptureInner=async(c:Capture)=>{captureStartedRef.current=true;setCapturePhotoFailures(c.photo_failures||[]);try{gotProperty(await jobResult(await api('/extract/capture',{method:'POST',body:JSON.stringify({...captureRequest(c),merge_into_property_id:mergeMode?property?.id:undefined,background:true})})),'capture')}
   catch(e:any){if(e?.status!==404&&e?.status!==405)throw e;
-   gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:c.html||c.text||c.title,kind:c.html?'html':'text',source_url:c.source_url||undefined})}),'capture')}};
+   gotProperty(await api('/extract/paste',{method:'POST',body:JSON.stringify({content:c.html||c.text||c.title,kind:c.html?'html':'text',source_url:c.source_url||undefined,merge_into_property_id:mergeMode?property?.id:undefined})}),'capture')}};
  const importCapture=(c:Capture)=>run('capture',async()=>importCaptureInner(c),{method:'capture',url:c.source_url});
  // One smart Add-property box: route whatever was pasted/dropped to the
- // existing method that handles it. Blocked links never reach here (the
- // box shows the instant notice instead of a Continue).
+ // existing method that handles it. Blocked links get a Searching
+ // attempt inside the box first, then the blocked message + one-click
+ // route; they only reach here if the server allows the read.
  const smartRoute=(route:SmartRoute)=>{
-   if(route.kind==='link'){setUrl(route.url);extractUrl(route.url)}
+   if(route.kind==='link'&&route.job?.property_id){
+     // Searching attempt already read it: reuse, never extract twice.
+     setUrl(route.url);
+     run('extract',async()=>{const p=await api('/properties/'+route.job.property_id);
+       gotProperty({property:{...p,merge_report:route.job.result?.merge_report||p.merge_report},extraction:route.job.extraction||p.extraction},'url')},{method:'url',url:route.url})}
+   else if(route.kind==='link'){setUrl(route.url);extractUrl(route.url)}
    else if(route.kind==='capture-json'){try{importCapture(parseCapture(route.content))}catch{errToast(new Error(t('captureInvalidJson')))}}
    else{setPaste(route.content);setPasteKind(route.kind);
      doPaste(route.content,route.kind)}};
@@ -174,7 +212,7 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    Object.entries(v).forEach(([k,val]:any)=>{if(k==='features'||k==='amenities'||k==='nearby')return;
      const text=typeof val==='string'?val.trim():val;if(text===''||text==null)return;
      fields[k]=numeric[k]?numeric[k](String(text)):text});
-   gotProperty(await api('/extract/manual',{method:'POST',body:JSON.stringify({fields,features:splitManualList(v.features),amenities:splitManualList(v.amenities),nearby:splitManualList(v.nearby)})}),'manual')},{method:'manual'});
+   gotProperty(await api('/extract/manual',{method:'POST',body:JSON.stringify({fields,features:splitManualList(v.features),amenities:splitManualList(v.amenities),nearby:splitManualList(v.nearby),merge_into_property_id:mergeMode?property?.id:undefined})}),'manual')},{method:'manual'});
  const patchField=async(name:string,patch:any)=>{const prev=property;const prevMeta=meta;
    // One-tap conflict pick (verified patch): the other value is dismissed
    // from the property + summary state at once, not just the card.
@@ -188,24 +226,37 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
  const setImages=(imgs:any[])=>setProperty((p:any)=>({...p,images:imgs}));
  const refreshProperty=async()=>{try{setProperty(await api('/properties/'+property.id))}catch{}};
  const uploadImages=(files:File[])=>run('img',async()=>{const fd=new FormData();files.forEach(f=>fd.append('files',f));
-   const d=await api(`/properties/${property.id}/images`,{method:'POST',body:fd});
+   setUploadPct(0);const d=await uploadWithProgress(`/properties/${property.id}/images`,fd,setUploadPct);setUploadPct(null);
    const{images:added,errors}=parseImageUploadResult(d);setImageErrors(errors);
-   if(added.length&&added[0]?.id)setImages([...images,...added]);else await refreshProperty();
+   if(added.length&&added[0]?.id){const byId=new Map(images.map((x:any)=>[x.id,x]));
+     added.forEach((a:any)=>byId.set(a.id,a));
+     setImages([...byId.values()].sort((a:any,b:any)=>(a.sort_order??0)-(b.sort_order??0)))}
+   else await refreshProperty();
    if(errors.length)toast(t('imageUploadErrors'),'err',errors.join(' · '));else toast(t('saved'),'ok')});
  const patchImage=async(img:any,patch:any)=>{const prev=images;setImages(images.map((x:any)=>x.id===img.id?{...x,...patch}:patch.is_main?{...x,is_main:false}:x));
-   try{await api('/images/'+img.id,{method:'PATCH',body:JSON.stringify(patch)})}catch(e){setImages(prev);errToast(e)}};
- const applyAutoCleanAll=async(v:boolean)=>{setAutoCleanAll(v);let failed=0;
+   try{await api('/images/'+img.id,{method:'PATCH',body:JSON.stringify(patch)});
+     // Label/caption/included can re-order + re-choose the cover server-side.
+     if(patch.room_label||patch.caption!==undefined||patch.included!==undefined)await refreshProperty()}
+   catch(e){setImages(prev);errToast(e)}};
+ const applyAutoCleanAll=async(v:boolean)=>{if(v&&!cleanRightsAck){toast(t('cleanRightsAckFirst',{defaultValue:'First tick the confirmation that these are your own photos or you have permission to edit them.'}),'err');return}setAutoCleanAll(v);let failed=0;
    for(const img of images){try{await api('/images/'+img.id,{method:'PATCH',body:JSON.stringify({auto_clean:v})});
-     if(v&&['none','failed'].includes(img.clean_status||'none'))await api(`/images/${img.id}/clean`,{method:'POST',body:'{}'})}catch{failed++}}
+     if(v&&['none','failed'].includes(img.clean_status||'none'))await api(`/images/${img.id}/clean`,{method:'POST',body:JSON.stringify({confirm_rights:true})})}catch{failed++}}
    if(failed){setAutoCleanAll(!v);toast(t('couldNotLoad'),'err')}await refreshProperty()};
  const applyEnhance=async(v:boolean)=>{setEnhancePhotos(v);setEnhanceNote('');
    let confirmed=false;const next=[...images];
    for(let i=0;i<next.length;i++){try{const d=await api('/images/'+next[i].id,{method:'PATCH',body:JSON.stringify({enhanced:v})});
      const merged=d?.image||d;if(merged&&'enhanced' in merged){confirmed=true;next[i]={...next[i],...merged}}}catch{}}
    if(confirmed){setImages(next);setEnhanceNote(v?t('enhanceSavedNote'):'')}else{setEnhancePhotos(!v);toast(t('couldNotLoad'),'err')}};
+ const arrangePhotos=()=>run('save',async()=>{
+   const d=await api(`/properties/${property.id}/photos/arrange`,{method:'POST',body:JSON.stringify({force_order:true})});
+   if(Array.isArray(d?.images))setImages(d.images);
+   setProperty((p:any)=>({...p,manual_photo_order:false}));
+   toast(t('photosArranged'),'ok',
+     d?.duplicates_removed?t('photosDuplicatesRemoved',{count:fmtNum(d.duplicates_removed,uiLang)}):undefined)});
+ const openCrop=(img:any)=>{setCrop({x:0,y:0});setZoom(1);setCropArea(null);setCropImg(img)};
  const reorderImages=async(next:any[])=>{const prev=images;setImages(next);
    try{await api('/images/reorder',{method:'POST',body:JSON.stringify({property_id:property.id,ordered_ids:next.map((x:any)=>x.id)})})}catch(err){setImages(prev);errToast(err)}};
- const onDragEnd=async(e:any)=>{const{active,over}=e;if(!over||active.id===over.id)return;
+ const onDragEnd=async(e:any)=>{if(busyRef.current)return;const{active,over}=e;if(!over||active.id===over.id)return;
    const oldI=images.findIndex((x:any)=>String(x.id)===active.id),newI=images.findIndex((x:any)=>String(x.id)===over.id);
    if(oldI<0||newI<0)return;
    await reorderImages(arrayMove(images,oldI,newI).map((x:any,i:number)=>({...x,sort_order:i})))};
@@ -222,12 +273,20 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    const b=brochure?.id?await api('/brochures/'+brochure.id,{method:'PATCH',body:JSON.stringify(patchBody)}):await api('/brochures',{method:'POST',body:JSON.stringify(body)});
    setBrochure(b);lastSavedRef.current=JSON.stringify(settings(editOverride));return b};
  useEffect(()=>{if(!brochure?.id||busy)return;const cur=JSON.stringify(settings());if(cur===lastSavedRef.current)return;
-  const id=brochure.id;const timer=setTimeout(async()=>{setSaveState('saving');
+  const id=brochure.id;const timer=setTimeout(async()=>{if(busyRef.current)return;setSaveState('saving');
    try{const b=await api('/brochures/'+id,{method:'PATCH',body:JSON.stringify({settings:JSON.parse(cur)})});
     lastSavedRef.current=cur;if(b?.id)setBrochure(b);setSaveState('saved')}
    catch(e){setSaveState('');errToast(e)}},800);
   return ()=>clearTimeout(timer)},[edit,blocks,brochure?.id,busy,autoCleanAll,cleanState.choices,enhancePhotos]); // eslint-disable-line
- const renderPreview=(tplId:string=templateId,editOverride?:any)=>run('preview',async()=>{const b=await ensureBrochure(tplId,editOverride);const d=await api(`/brochures/${b.id}/preview`,{method:'POST'});setPages(d.pages||[]);setPhotoWarnings(d.photo_warnings||[]);setPreviewVersion(v=>v+1);renderedKeyRef.current=JSON.stringify({s:settings(editOverride),templateId:tplId,layout,lang,profileId,p:property?JSON.stringify(property.fields||{}).length+':'+(images||[]).map((x:any)=>x.id+':'+(x.clean_status||'')+':'+(x.included===false?'0':'1')).join(','):''})});
+ // Full-payload stale key (every field/photo/setting, not just JSON
+ // length + photo ids): any change after the preview marks it stale.
+ const currentRenderKey=(tplId:string=templateId,editOverride?:any)=>brochureRenderKey({settings:settings(editOverride),templateId:tplId,layout,lang,profileId,profile:profileList.find((x:any)=>String(x.id)===String(profileId))||null,property});
+ const previewJob=async(brochureId:string)=>jobResult(await api(`/brochures/${brochureId}/preview`,{method:'POST',body:JSON.stringify({background:true})}));
+ const renderPreview=(tplId:string=templateId,editOverride?:any)=>run('preview',async()=>{const seq=++previewSeqRef.current;const gen=genRef.current;const b=await ensureBrochure(tplId,editOverride);const d=await previewJob(b.id);
+   // A newer preview (or a discard) superseded this one: never let a
+   // stale render land on screen or race a download.
+   if(seq!==previewSeqRef.current||gen!==genRef.current)return;
+   setPages(d.pages||[]);setPhotoWarnings(d.photo_warnings||[]);setPreviewVersion(v=>v+1);previewHashRef.current=d.render_hash||'';renderedKeyRef.current=currentRenderKey(tplId,editOverride)});
  // Tapping a style in the gallery applies it in the browser at once:
  // old slides are cleared (no stale design can stay on screen), the new
  // style's own colours/font are used unless the user customised them,
@@ -252,12 +311,20 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
   try{const d=await api(`/brochures/${b.id}/regenerate-profile`,{method:'POST'});
    const nb=d?.brochure||(d?.id?d:null);if(nb)setBrochure(nb);const s=nb?.settings||d?.settings;
    if(s)setEdit((e:any)=>({...e,contact_visibility:normalizeContactVisibility(s.contact_visibility??e.contact_visibility),qr_target:normalizeQrTarget(s.qr_target??e.qr_target),footer_override:s.footer_override??e.footer_override,tagline_override:s.tagline_override??e.tagline_override}));
-   profiles.refetch();const p=await api(`/brochures/${b.id}/preview`,{method:'POST'});setPages(p.pages||[]);setPhotoWarnings(p.photo_warnings||[]);setPreviewVersion(v=>v+1);toast(t('regenerateProfile'),'ok')}
+   profiles.refetch();const p=await previewJob(b.id);setPages(p.pages||[]);setPhotoWarnings(p.photo_warnings||[]);setPreviewVersion(v=>v+1);previewHashRef.current=p.render_hash||'';renderedKeyRef.current=currentRenderKey();toast(t('regenerateProfile'),'ok')}
   catch(e:any){if(e?.status===404||e?.status===405)toast(t('regenerateProfile'),'err',t('regenerateUnavailable'));else errToast(e)}});
  // Render first, then download: a fresh brochure has no rendered file yet,
  // so downloading straight away 404s. Download and Share share this path.
  const renderAndFetch=async(format:string)=>{const b=await ensureBrochure();
-   try{const j=await api(`/brochures/${b.id}/render`,{method:'POST',body:JSON.stringify({format})});if(j.job_id)await pollJob(j.job_id,setJob)}catch(e:any){if(e.status!==404&&e.status!==405)throw e}
+   // Download always renders/reuses the LATEST brochure; if anything
+   // changed since the preview on screen, say so instead of silently
+   // handing over a file that differs from what was previewed.
+   let warned=false;
+   if(pages.length&&renderedKeyRef.current&&renderedKeyRef.current!==currentRenderKey()){toast(t('downloadChangedSincePreview'),'info');warned=true}
+   try{const j=await api(`/brochures/${b.id}/render`,{method:'POST',body:JSON.stringify({format})});
+     if(j.changed_since_preview&&!warned)toast(t('downloadChangedSincePreview'),'info');
+     if(j.job_id){const done=await pollJob(j.job_id,setJob);if(done?.result?.changed_since_preview&&!warned&&!j.changed_since_preview)toast(t('downloadChangedSincePreview'),'info')}
+   }catch(e:any){if(e.status!==404&&e.status!==405)throw e}
    const blob=await api(`/brochures/${b.id}/download?format=${format}`);
    return blob instanceof Blob?blob:new Blob([JSON.stringify(blob)])};
  const download=async(format:string)=>run('dl',async()=>{const blob=await renderAndFetch(format);
@@ -272,7 +339,7 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
  const selectedProfile=profileList.find((p:any)=>String(p.id)===String(profileId));
  const tpl=templateList.find(x=>x.id===templateId)||templateList[0];
  const cropSrc=useAuthImageUrl(cropImg?.url||cropImg?.thumb_url);
- const previewStale=pages.length>0&&renderedKeyRef.current!==''&&renderedKeyRef.current!==JSON.stringify({s:settings(),templateId,layout,lang,profileId,p:property?JSON.stringify(property.fields||{}).length+':'+(images||[]).map((x:any)=>x.id+':'+(x.clean_status||'')+':'+(x.included===false?'0':'1')).join(','):''});
+ const previewStale=pages.length>0&&renderedKeyRef.current!==''&&renderedKeyRef.current!==currentRenderKey();
  const counts=useMemo(()=>fieldStateCounts(property),[property]);
  const flagged=flaggedCount(images);
  // Print-time warnings: freshest preview response wins; before any
@@ -286,7 +353,7 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
   setEdit((e:any)=>({...e,colors:editCustom.colors?e.colors:cf.colors,font:editCustom.font?e.font:cf.font}))},[templateId,profileId,templatesQ.data,profiles.data]); // eslint-disable-line
  useEffect(()=>{if(selectedProfile?.language)setLang(selectedProfile.language);else if(uiLang)setLang(uiLang)},[profileId]); // eslint-disable-line
  const goStep=(i:number)=>{if(canGoToStep(i,!!property,attested))setStep(i);else if(i>1)toast(t('attestFirst'),'err')};
- const onAlternative=(k:AlternativeKind)=>{setStep(0);
+ const onAlternative=(k:AlternativeKind)=>{if(property)setMergeMode(true);setStep(0);
    if(k==='paste'){setTab('');
      // Listing text goes in the smart box above (no duplicate paste
      // box): focus it with any blocked link selected, ready to paste over.
@@ -295,24 +362,26 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    setTab(k)};
  const canNext=step===0?!!property:step===1?attested:true;
  const busyLabel=busy==='dl'?t('makingFile',{format:'PDF'}):t(BUSY_LABEL[busy]||'workingNow');
- return(<div className="max-w-5xl mx-auto"><div className="flex flex-wrap items-center justify-between gap-3 mb-4"><h1 ref={headingRef} tabIndex={-1} className="text-2xl sm:text-3xl font-extrabold">{t('create')}</h1>{property&&<button className="btn2" onClick={discardDraft}>{t('discardDraft')}</button>}</div>
+ return(<div className="max-w-5xl mx-auto"><div className="flex flex-wrap items-center justify-between gap-3 mb-4"><h1 ref={headingRef} tabIndex={-1} className="text-2xl sm:text-3xl font-extrabold">{t('create')}</h1>{property&&<button className="btn2" disabled={!!busy} onClick={discardDraft}>{t('discardDraft')}</button>}</div>
  <p className="text-sm font-bold text-brand-700 dark:text-brand-100 mb-2" aria-live="polite">{t('stepOfTotal',{current:fmtNum(step+1,uiLang),total:fmtNum(CREATE_STEPS.length,uiLang)})} — {t(CREATE_STEPS[step])}</p>
- <ol className="grid grid-cols-4 gap-1.5" aria-label={t('stepsLabel')}>{CREATE_STEPS.map((s,i)=>(<li key={s}><button aria-current={step===i?'step':undefined} disabled={!canGoToStep(i,!!property,attested)} title={i>1&&property&&!attested?t('attestFirst'):''} onClick={()=>goStep(i)} className={`w-full rounded-xl px-2 py-2 text-[13px] sm:text-sm font-bold min-h-[44px] leading-snug ${step===i?'bg-brand-600 text-white':i<step?'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100':'bg-white dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700'}`}>{fmtNum(i+1,uiLang)}. {t(s)}</button></li>))}</ol>
- {busy&&<BusyBanner label={busyLabel} job={job} onCancel={job?.id?async()=>{try{await api('/jobs/'+job.id+'/cancel',{method:'POST',body:'{}'});toast(t('cancelJob'),'info')}catch(e){errToast(e)}}:undefined}/>}
+ <ol className="grid grid-cols-4 gap-1.5" aria-label={t('stepsLabel')}>{CREATE_STEPS.map((s,i)=>(<li key={s}><button aria-current={step===i?'step':undefined} disabled={!!busy||!canGoToStep(i,!!property,attested)} title={i>1&&property&&!attested?t('attestFirst'):''} onClick={()=>goStep(i)} className={`w-full rounded-xl px-2 py-2 text-[13px] sm:text-sm font-bold min-h-[44px] leading-snug ${step===i?'bg-brand-600 text-white':i<step?'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100':'bg-white dark:bg-slate-800 ring-1 ring-slate-200 dark:ring-slate-700'}`}>{fmtNum(i+1,uiLang)}. {t(s)}</button></li>))}</ol>
+ {busy&&<BusyBanner label={busyLabel} job={job} uploadPct={uploadPct} onCancel={job?.id?async()=>{try{await api('/jobs/'+job.id+'/cancel',{method:'POST',body:'{}'});toast(t('cancelJob'),'info')}catch(e){errToast(e)}}:undefined}/>}
  <motion.section key={step} initial={reduce?false:{opacity:0,y:8}} animate={{opacity:1,y:0}} transition={{duration:reduce?0:.25}} className="mt-4">
- {step===0&&<div className="space-y-4">{failure&&<ExtractionResultPanel meta={failure} onAlternative={onAlternative}/>}
+ {step===0&&<div className="space-y-4">{mergeMode&&property&&<div className="card" role="status" data-testid="merge-active"><p className="font-bold">{t('addMoreDetails')}</p><p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{t('addMoreActive')}</p><button className="btn2 mt-2" disabled={!!busy} onClick={()=>setMergeMode(false)}>{t('addMoreCancel')}</button></div>}
+  {failure&&<ExtractionResultPanel meta={failure} onAlternative={onAlternative}/>}
   <SmartAddBox busy={!!busy} initialValue={url} onRoute={smartRoute} onFiles={smartFiles}
+   mergeIntoPropertyId={mergeMode?property?.id:undefined}
    onAlternative={onAlternative} onBlockedLink={link=>setUrl(link)}/>
   {!online&&<p className="text-sm text-amber-700 dark:text-amber-300" role="status">{t('onlineOnly')} — {t('altManual')}</p>}
   <div className="card"><h2 className="font-extrabold text-lg mb-3">{t('otherWaysTitle')}</h2><div className="flex flex-wrap gap-2 mb-4" role="group" aria-label={t('otherWaysTitle')}>
    {[['screenshot',ScanText,t('screenshotTab')],['upload',Upload,t('uploadHtml')],['manual',PencilLine,t('manual')],['bookmarklet',Bookmark,t('bookmarklet')]].map(([k,Icon,label]:any)=>(
-   <button key={k} aria-pressed={tab===k} className={tab===k?'btn':'btn2'} onClick={()=>setTab(k)}><Icon size={16}/>{label}</button>))}</div>
-  {tab==='screenshot'&&<ScreenshotOcrPanel busy={busy==='paste'} onUseTexts={doScreenshots} initialFiles={pendingScreenshots} onInitialFilesConsumed={()=>setPendingScreenshots([])}/>}
+   <button key={k} aria-pressed={tab===k} disabled={!!busy} className={tab===k?'btn':'btn2'} onClick={()=>setTab(k)}><Icon size={16}/>{label}</button>))}</div>
+  {tab==='screenshot'&&<ScreenshotOcrPanel busy={busy==='paste'} onUseTexts={doScreenshots} onUseScreenshots={doScreenshotsUpload} initialFiles={pendingScreenshots} onInitialFilesConsumed={()=>setPendingScreenshots([])}/>}
   {tab==='upload'&&<div data-testid="upload-dropzone" className={`rounded-2xl border-2 border-dashed p-4 transition-colors ${uploadDrag?'border-brand-600 bg-brand-50 dark:bg-slate-800':'border-slate-300 dark:border-slate-600'}`}
    onDragEnter={e=>{e.preventDefault();setUploadDrag(true)}}
    onDragOver={e=>{e.preventDefault();setUploadDrag(true)}}
    onDragLeave={e=>{if(!e.currentTarget.contains(e.relatedTarget as Node))setUploadDrag(false)}}
-   onDrop={e=>{e.preventDefault();setUploadDrag(false);uploadHtmlFiles([...(e.dataTransfer.files||[])])}}>
+   onDrop={e=>{e.preventDefault();setUploadDrag(false);if(!busyRef.current)uploadHtmlFiles([...(e.dataTransfer.files||[])])}}>
    <h2 className="font-extrabold text-lg mb-1">{t('altUpload')}</h2><p className="text-sm text-slate-500 mb-1">{t('uploadGuide')}</p>
    <p className={`text-sm font-semibold mb-3 ${uploadDrag?'text-brand-700 dark:text-brand-100':'text-slate-500'}`} role="status">{t('uploadDropHere')}</p>
    <input type="url" inputMode="url" aria-label={t('sourceUrlOptional')} dir="ltr" className="input mb-3" placeholder={t('sourceUrlOptional')} value={url} onChange={e=>setUrl(e.target.value)}/>
@@ -334,6 +403,17 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
   <div className="space-y-6">
   <section aria-label={t('stepCheckDetails')} className="space-y-4">
    <ImportSummary meta={meta} property={property} photoFailures={capturePhotoFailures} onFix={fixImportProblem}/>
+   {mergeReport&&<div className="card" role="status" data-testid="merge-report"><p className="font-bold">{t('mergeDone')}</p>
+    <ul className="text-sm mt-1 space-y-0.5">
+     {(mergeReport.added_fields||[]).length>0&&<li>{t('mergeAdded',{count:fmtNum(mergeReport.added_fields.length,uiLang)})}: {mergeReport.added_fields.join(', ')}</li>}
+     {(mergeReport.kept_fields||[]).length>0&&<li>{t('mergeKept',{count:fmtNum(mergeReport.kept_fields.length,uiLang)})}</li>}
+     {(mergeReport.conflict_fields||[]).length>0&&<li className="font-semibold text-amber-700 dark:text-amber-300">{t('mergeConflicts',{count:fmtNum(mergeReport.conflict_fields.length,uiLang)})}: {mergeReport.conflict_fields.join(', ')}</li>}
+     {mergeReport.added_images>0&&<li>{t('mergePhotos',{count:fmtNum(mergeReport.added_images,uiLang)})}</li>}
+     {mergeReport.duplicate_images>0&&<li>{t('mergeDupPhotos',{count:fmtNum(mergeReport.duplicate_images,uiLang)})}</li>}
+     {(mergeReport.missing||[]).length>0?<li>{t('mergeMissing',{fields:mergeReport.missing.join(', ')})}</li>:<li>{t('mergeNothingMissing')}</li>}
+    </ul></div>}
+   <div className="card"><p className="font-bold">{t('addMoreDetails')}</p><p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{t('addMoreHelp')}</p>
+    <button className="btn mt-2" disabled={!!busy} onClick={()=>{setMergeMode(true);setMergeReport(null);setFailure(null);const title=fieldVal(property,'title');if(title)manual.setValue('title',String(title));setStep(0)}}>{t('addMoreDetails')}</button></div>
    {meta&&<ExtractionResultPanel meta={meta} onAlternative={onAlternative}/>}
    <div className="card"><p className="font-bold" role="status">{t('detailsFound',{count:fmtNum(counts.ok+counts.check,uiLang)})}</p>
    <p className="text-sm text-slate-500 dark:text-slate-400 mb-2">{t('detailsHelp')}</p>
@@ -350,18 +430,23 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
    <label className="card flex gap-3 items-start cursor-pointer"><input type="checkbox" className="h-6 w-6 mt-0.5 shrink-0" checked={attested} onChange={e=>attest(e.target.checked)}/><span className="font-semibold">{t('attest')}</span></label>
   </section>
   <section id="photos-section" aria-label={t('stepPhotos')} className="space-y-4">
-   <div><h2 className="font-extrabold text-xl">{t('stepPhotos')}</h2><p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t('photosHelp')}</p></div>
+   <div><h2 className="font-extrabold text-xl">{t('stepPhotos')}</h2><p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t('photosHelp')}</p>
+   {images.length>1&&<div className="mt-2"><button className="btn2" disabled={!!busy} onClick={arrangePhotos}>{t('arrangePhotos')}</button>
+   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{t('arrangePhotosHelp')}</p>
+   {property.manual_photo_order&&<p className="text-xs font-semibold text-amber-700 dark:text-amber-300 mt-1" role="status">{t('manualPhotoOrderNote')}</p>}</div>}</div>
    {!cleanState.unavailable&&<BrochureCleanToggle enabled={autoCleanAll} onChange={applyAutoCleanAll} flagged={flagged} lang={uiLang}/>}
+   <div><h2 className="font-extrabold text-xl">{t('stepPhotos')}</h2><p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">{t('photosHelp')}</p></div>
+   {!cleanState.unavailable&&<BrochureCleanToggle enabled={autoCleanAll} onChange={applyAutoCleanAll} flagged={flagged} lang={uiLang} onRightsAckChange={setCleanRightsAck}/>}
    <AiCleanCard/>
    <div className="card border-2 border-dashed !border-slate-300 dark:!border-slate-600 text-center"
-    onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(e.dataTransfer.files.length)uploadImages([...e.dataTransfer.files])}}>
+    onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();if(!busyRef.current&&e.dataTransfer.files.length)uploadImages([...e.dataTransfer.files])}}>
     <p className="font-bold mb-2">{t('addPhotos')}</p><p className="text-sm text-slate-500 mb-3">{t('dragDropPhotos')}</p>
     {images.length>0&&<p className="text-sm font-semibold mb-2" role="status">{t('photosSummary',{included:fmtNum(images.filter((x:any)=>x.included!==false).length,uiLang),total:fmtNum(images.length,uiLang)})}</p>}
     {images.length>0&&!images.some((x:any)=>x.is_main)&&<p className="text-sm text-amber-700 dark:text-amber-300 mb-2" role="alert">{t('noMainPhoto')}</p>}
     {images.some((x:any)=>x.is_main&&x.included===false)&&<p className="text-sm text-amber-700 dark:text-amber-300 mb-2" role="alert">{t('mainPhotoExcluded')}</p>}
     {imageErrors.length>0&&<div className="text-start rounded-xl bg-red-50 dark:bg-red-900/30 p-3 mb-3" role="alert"><p className="font-bold text-sm">{t('imageUploadErrors')}</p>{imageErrors.map((e,i)=><p key={i} className="text-sm break-words">{e}</p>)}</div>}
     <div className="flex flex-wrap justify-center gap-2"><button id="add-photos-btn" className="btn" disabled={!!busy} onClick={()=>fileRef.current?.click()}><Upload size={16}/>{busy==='img'?t('uploadingPhotos'):t('addPhotos')}</button>
-    <label className="btn2 cursor-pointer"><Camera size={16}/>{t('camera')}<input type="file" accept="image/*" capture="environment" className="sr-only" onChange={e=>{const fs=[...(e.target.files||[])];e.target.value='';if(fs.length)uploadImages(fs)}}/></label></div>
+    <label className={`btn2 ${busy?'opacity-50 pointer-events-none':'cursor-pointer'}`}><Camera size={16}/>{t('camera')}<input type="file" accept="image/*" capture="environment" className="sr-only" disabled={!!busy} onChange={e=>{const fs=[...(e.target.files||[])];e.target.value='';if(fs.length)uploadImages(fs)}}/></label></div>
     <input ref={fileRef} type="file" accept="image/*" multiple className="sr-only" aria-label={t('addPhotos')} onChange={e=>{const fs=[...(e.target.files||[])];e.target.value='';if(fs.length)uploadImages(fs)}}/></div>
    {images.length>0&&<CheckerSection images={images} lang={uiLang} filter={checkerFilter} onFilter={setCheckerFilter} enhance={enhancePhotos} onEnhance={applyEnhance} enhanceNote={enhanceNote}/>}
    {!images.length?<Empty title={t('noPhotosYet')} body={t('addPhotos')}/>:
@@ -373,15 +458,17 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
      <AuthImg src={displayUrl||img.thumb_url||img.url} alt={img.caption||''} className="w-full h-44 object-cover rounded-xl bg-slate-100"/>
      <div className="mt-2"><CheckerStatusChip img={img} lang={uiLang}/></div>
      {warns.map((w:string,i:number)=><p key={i} className="text-xs text-amber-700 dark:text-amber-300 mt-1.5" role="alert">⚠ {w}</p>)}
-     <input aria-label={t('caption')} className="input mt-2" placeholder={t('caption')} defaultValue={img.caption||''} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}} onBlur={e=>{if(e.target.value!==(img.caption||''))patchImage(img,{caption:e.target.value})}}/>
+     {img.source==='screenshot'&&<p className="mt-2"><span className="badge bg-brand-100 text-brand-800 dark:bg-slate-800 dark:text-brand-100">{t('photoFromScreenshot')}{img.detection_confidence?` · ${fmtNum(Math.round(img.detection_confidence*100),uiLang)}%`:''}</span></p>}
+     <RoomLabelSelect value={img.room_label||'other'} onChange={label=>patchImage(img,{room_label:label})}/>
+     <input aria-label={t('caption')} disabled={!!busy} className="input mt-2" placeholder={t('caption')} defaultValue={img.caption||''} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}} onBlur={e=>{if(e.target.value!==(img.caption||''))patchImage(img,{caption:e.target.value})}}/>
      <div className="flex flex-wrap gap-1.5 mt-2">
-      <button aria-pressed={!!img.is_main} className={img.is_main?'btn !px-3':'btn2 !px-3'} onClick={()=>patchImage(img,{is_main:true})}><Star size={15}/>{t('main')}</button>
-      <label className="btn2 !px-3 cursor-pointer"><input type="checkbox" className="h-5 w-5" checked={img.included!==false} onChange={e=>patchImage(img,{included:e.target.checked})}/>{t('include')}</label>
-      <button className="btn2 !px-3" aria-label={t('crop')} title={t('crop')} onClick={()=>setCropImg(img)}><Crop size={15}/></button>
-      <button className="btn2 !px-3" aria-label={t('rotate')} title={t('rotate')} onClick={()=>run('rot',async()=>{await api(`/images/${img.id}/transform`,{method:'POST',body:JSON.stringify({rotate:90})});await refreshProperty()})}><RotateCw size={15}/></button>
-      <button className="btn2 !px-3" aria-label={t('movePhotoEarlier')} title={t('movePhotoEarlier')} disabled={images.findIndex((x:any)=>x.id===img.id)<=0} onClick={()=>movePhoto(img,-1)}><ChevronUp size={15}/></button>
-      <button className="btn2 !px-3" aria-label={t('movePhotoLater')} title={t('movePhotoLater')} disabled={images.findIndex((x:any)=>x.id===img.id)>=images.length-1} onClick={()=>movePhoto(img,1)}><ChevronDown size={15}/></button>
-      <button className="btn2 !px-3 !text-red-600" aria-label={t('delete')} title={t('delete')} onClick={async()=>{if(!confirm(t('confirmDeletePhoto')))return;setImages(images.filter((x:any)=>x.id!==img.id));try{await api('/images/'+img.id,{method:'DELETE'})}catch(e){errToast(e);refreshProperty()}}}><Trash2 size={15}/></button>
+      <button aria-pressed={!!img.is_main} disabled={!!busy} className={img.is_main?'btn !px-3':'btn2 !px-3'} onClick={()=>patchImage(img,{is_main:true})}><Star size={15}/>{t('main')}</button>
+      <label className="btn2 !px-3 cursor-pointer"><input type="checkbox" className="h-5 w-5" disabled={!!busy} checked={img.included!==false} onChange={e=>patchImage(img,{included:e.target.checked})}/>{t('include')}</label>
+      <button className="btn2 !px-3" disabled={!!busy} aria-label={t('crop')} title={t('crop')} onClick={()=>openCrop(img)}><Crop size={15}/></button>
+      <button className="btn2 !px-3" disabled={!!busy} aria-label={t('rotate')} title={t('rotate')} onClick={()=>run('rot',async()=>{await api(`/images/${img.id}/transform`,{method:'POST',body:JSON.stringify({rotate:90})});await refreshProperty()})}><RotateCw size={15}/></button>
+      <button className="btn2 !px-3" aria-label={t('movePhotoEarlier')} title={t('movePhotoEarlier')} disabled={!!busy||images.findIndex((x:any)=>x.id===img.id)<=0} onClick={()=>movePhoto(img,-1)}><ChevronUp size={15}/></button>
+      <button className="btn2 !px-3" aria-label={t('movePhotoLater')} title={t('movePhotoLater')} disabled={!!busy||images.findIndex((x:any)=>x.id===img.id)>=images.length-1} onClick={()=>movePhoto(img,1)}><ChevronDown size={15}/></button>
+      <button className="btn2 !px-3 !text-red-600" disabled={!!busy} aria-label={t('delete')} title={t('delete')} onClick={async()=>{if(!confirm(t('confirmDeletePhoto')))return;setImages(images.filter((x:any)=>x.id!==img.id));try{await api('/images/'+img.id,{method:'DELETE'})}catch(e){errToast(e);refreshProperty()}}}><Trash2 size={15}/></button>
      </div>
      <ImageCleanPanel img={img} lang={uiLang} autoCleanAll={autoCleanAll} state={cleanState} onState={setCleanState}
       onImageChange={next=>setImages(images.map((x:any)=>x.id===next.id?next:x))}/>
@@ -458,13 +545,13 @@ export function CreatePage(){const{t}=useTranslation();const toast=useStore(s=>s
   {!online&&<p className="text-sm text-amber-700 mt-3">{t('onlineOnly')}</p>}
   <div className="flex flex-wrap justify-center gap-2 mt-3">
    <button className="btn2" disabled={!online||!!busy||!attested} onClick={share}><Share2 size={16}/>{t('share')}</button>
-   <a className="btn2" target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(t('shareBrochureText')+': '+(fieldVal(property,'title')||''))}`}><MessageCircle size={16}/>{t('whatsappText')}</a>
+   <a className={`btn2 ${(!attested||busy)?'opacity-50 pointer-events-none':''}`} aria-disabled={!attested||!!busy} title={!attested?t('attestFirst'):''} target="_blank" rel="noreferrer" href={`https://wa.me/?text=${encodeURIComponent(t('shareBrochureText')+': '+(fieldVal(property,'title')||''))}`}><MessageCircle size={16}/>{t('whatsappText')}</a>
    <button className="btn2" disabled={!attested||!!busy} title={!attested?t('attestFirst'):''} onClick={()=>run('final',async()=>{const b=await ensureBrochure();await api(`/brochures/${b.id}/finalize`,{method:'POST'});toast(t('markFinal'),'ok')})}>{busy==='final'?t('workingNow'):t('markFinal')}</button>
   </div></div>}
  </motion.section>
  {step===1&&!attested&&<p className="text-sm font-semibold text-amber-800 dark:text-amber-300 mt-6" role="alert">{t('attestFirst')}</p>}<div className="sticky bottom-[76px] lg:bottom-4 z-20 flex justify-between gap-3 mt-4 pb-2 bg-[#faf6ef]/95 dark:bg-[#14100c]/95 backdrop-blur rounded-2xl px-2 py-2 ring-1 ring-[#e3d3b8] dark:ring-[#3a2e22]">
-  <button className="btn2" disabled={step===0} onClick={()=>setStep(step-1)}>{t('back')}</button>
-  {step<3&&<button className="btn" disabled={!canNext} title={step===1&&!attested?t('attest'):''} onClick={()=>goStep(step+1)}>{t('next')}</button>}
+  <button className="btn2" disabled={step===0||!!busy} onClick={()=>setStep(step-1)}>{t('back')}</button>
+  {step<3&&<button className="btn" disabled={!canNext||!!busy} title={step===1&&!attested?t('attest'):''} onClick={()=>goStep(step+1)}>{t('next')}</button>}
  </div>
  {cropImg&&<Modal title={t('crop')} onClose={()=>setCropImg(null)}>
   <div className="relative h-72 rounded-xl overflow-hidden bg-black"><Cropper image={cropSrc} crop={crop} zoom={zoom}  onCropChange={setCrop} onZoomChange={setZoom} onCropComplete={(_a:any,b:any)=>setCropArea(b)}/></div>

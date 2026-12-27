@@ -1,8 +1,8 @@
 import {render, screen, fireEvent, waitFor} from '@testing-library/react';
 import {describe, it, expect, vi, beforeEach, afterEach} from 'vitest';
 import {
-  MAX_SCREENSHOTS, mergeScreenshotTexts, screenshotFilesFromClipboard,
-  screenshotProblem,
+  MAX_SCREENSHOTS, cleanOcrText, mergeScreenshotTexts, needsUrduRetry,
+  ocrTextScore, screenshotFilesFromClipboard, screenshotProblem,
 } from './lib/screenshots';
 import {applyLang} from './lib/i18n';
 
@@ -145,5 +145,69 @@ describe('multi-screenshot panel', () => {
     expect(ocrMock).not.toHaveBeenCalled();
     expect((screen.getByRole('button', {name: /Use these words/}) as HTMLButtonElement).disabled)
       .toBe(true);
+  });
+});
+
+describe('cleanOcrText / English-first policy', () => {
+  // Exact old eng+urd OCR of Waleed's Zameen screenshot (2026-12-27).
+  const garbage = [
+    '٠د MARLA HOUSE FOR SALE IN THE HEART OF LAHORE! J ©',
+    '۔_۔-۔۱۱٭ب٢:۱۱ٹکجج چو و و وو ہبؤ سے PIE =',
+    'CF ےآ PKR 2.75 Crore',
+    '۱ کے 1 ۳۴ A © Education Town, Lahore >',
+    'TERM CL 3',
+    'نون 3 | nS PKR273Lakh/mo  PKR8250Lakh',
+    'i J 14 E Bi ۱ | تچ 85 68٥:  5دا8دامنح 585۱۷۵۷۰',
+    'نچ ھت چا کے : 0 7 <£ =n cp CBSDeveloper',
+    'Nr i 3 5 فان کس A Samee Ullah',
+    'داد 2 Report this property © Safety tips',
+  ].join('\n');
+  it('rejects Urdu-script garbage, loan figures and chrome from English shots', () => {
+    const cleaned = cleanOcrText(garbage);
+    expect(cleaned).toContain('PKR 2.75 Crore');
+    expect(cleaned).toContain('Education Town, Lahore');
+    expect(cleaned).toContain('CBS Developer');
+    expect(cleaned).toContain('Samee Ullah');
+    expect(cleaned).not.toContain('Lakh/mo');
+    expect(cleaned).not.toContain('TERM CL');
+    expect(cleaned).not.toContain('Report this property');
+    expect(/[\u0600-\u06FF]/.test(cleaned)).toBe(false);
+  });
+  it('photo-gallery garbage cleans to honestly empty', () => {
+    const gallery = '| Ch yy LL ] y ro.\n- pli = . Bi ow i jo 0 | h\n= x. dat | 7 | | i 3 We Poe MW';
+    expect(cleanOcrText(gallery)).toBe('');
+    expect(ocrTextScore(gallery)).toBe(0);
+    expect(needsUrduRetry(gallery)).toBe(true);
+  });
+  it('keeps real Urdu and does not retry readable English', () => {
+    const urdu = 'قیمت: 2.75 کروڑ\n5 مرلہ مکان برائے فروخت لاہور';
+    expect(cleanOcrText(urdu)).toContain('کروڑ');
+    expect(needsUrduRetry(urdu)).toBe(false);
+    const english = 'Details\nBedrooms 6 Beds Bathrooms 5 Baths\nArea 5 Marla';
+    expect(cleanOcrText(english)).toContain('Bedrooms 6 Beds');
+    expect(needsUrduRetry(english)).toBe(false);
+  });
+  it('icon digits do not become bedroom counts', () => {
+    expect(cleanOcrText('2 Bedrooms 6 Beds #5 Bathrooms 5 Baths'))
+      .toBe('Bedrooms 6 Beds Bathrooms 5 Baths');
+    expect(cleanOcrText('Bedrooms: 6 Bathrooms: 5')).toContain('Bedrooms: 6');
+  });
+});
+
+describe('screenshot language default', () => {
+  it('reads English first by default; Urdu only when selected', async () => {
+    ocrMock.mockImplementation(async () => '5 Marla house, PKR 1.5 Crore');
+    render(<ScreenshotOcrPanel busy={false} onUseTexts={() => {}} />);
+    const english = screen.getByRole('button', {name: 'English'});
+    expect(english.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.change(screen.getByLabelText(/Choose screenshots/),
+      {target: {files: [shot('en.png')]}});
+    await waitFor(() => expect(ocrMock).toHaveBeenCalled());
+    expect(ocrMock.mock.calls[0][1]).toBe('eng');
+    fireEvent.click(screen.getByRole('button', {name: 'Urdu'}));
+    fireEvent.change(screen.getByLabelText(/Choose screenshots/),
+      {target: {files: [shot('ur.png')]}});
+    await waitFor(() => expect(ocrMock).toHaveBeenCalledTimes(2));
+    expect(ocrMock.mock.calls[1][1]).toBe('urd');
   });
 });

@@ -1,10 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-title Brochure Generator
+title Brochures
 
 echo ============================================
-echo  Brochure Generator - starting
+echo  Brochures - starting
 echo ============================================
 echo.
 
@@ -34,7 +34,7 @@ rem --- Python must be 3.11 or newer (3.12 recommended) ---
 "%PYEXE%" %PYARGS% -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
 if errorlevel 1 (
   echo The Python found on this computer is too old.
-  echo Brochure Generator needs Python 3.11 or newer ^(3.12 recommended^).
+  echo Brochures needs Python 3.11 or newer ^(3.12 recommended^).
   echo.
   echo Please install Python 3.12 from:
   echo   https://www.python.org/downloads/
@@ -87,34 +87,63 @@ if errorlevel 1 (
   )
 )
 
-rem --- Screens: use the ready-made copy if shipped; rebuild only if missing ---
-if not exist "frontend\dist\index.html" (
-  where npm >nul 2>nul
-  if errorlevel 1 (
-    echo The ready-made screens folder ^(frontend\dist^) is missing, and
-    echo Node.js is not installed to rebuild it.
-    echo.
-    echo Either use the full Brochure Generator package ^(which includes
-    echo frontend\dist^), or install Node 20 or newer from
-    echo https://nodejs.org/ and double-click this file again.
-    echo.
-    pause
-    exit /b 1
-  )
-  echo First run: building the screens. This can take a few minutes...
-  pushd frontend
-  call npm install
-  if errorlevel 1 (
-    popd
-    goto :failed
-  )
-  call npm run build
-  if errorlevel 1 (
-    popd
-    goto :failed
-  )
+rem --- Screens: never run a stale frontend\dist -----------------------
+rem packaging\frontend_dist_stamp.py compares dist\version.txt
+rem (version + source hash) and source timestamps:
+rem   0 = fresh (Node not needed), 3 = legacy dist with no stamp but
+rem   no source newer than it, 2 = stale/missing (rebuild required).
+set "DIST_STATE=2"
+set "DIST_REASON=the ready-made screens folder (frontend\dist) is missing"
+if not exist "packaging\frontend_dist_stamp.py" goto :dist_checker_missing
+backend\.venv\Scripts\python.exe packaging\frontend_dist_stamp.py check --root "%CD%" > "%TEMP%\brochures-dist-check.txt" 2>nul
+set "DIST_STATE=%ERRORLEVEL%"
+if exist "%TEMP%\brochures-dist-check.txt" set /p DIST_REASON=<"%TEMP%\brochures-dist-check.txt"
+goto :dist_decide
+:dist_checker_missing
+if exist "frontend\dist\index.html" set "DIST_STATE=3"
+if exist "frontend\dist\index.html" set "DIST_REASON=the screens checker (packaging\frontend_dist_stamp.py) is missing, so the screens could not be verified"
+:dist_decide
+if "%DIST_STATE%"=="0" goto :dist_fresh
+where npm >nul 2>nul
+if not errorlevel 1 goto :dist_rebuild
+if "%DIST_STATE%"=="3" goto :dist_legacy_warn
+echo Cannot start: %DIST_REASON%,
+echo and Node.js is not installed to rebuild the screens.
+echo Starting anyway would show old screens, so nothing was started.
+echo.
+echo Either use the full Brochures package (which includes fresh
+echo frontend\dist), or install Node 20 or newer from
+echo https://nodejs.org/ and double-click this file again.
+echo.
+pause
+exit /b 1
+:dist_legacy_warn
+echo WARNING: %DIST_REASON%.
+echo Node.js is not installed, so the screens cannot be rebuilt or
+echo fully verified. Starting with the screens as they are. Install
+echo Node 20 or newer from https://nodejs.org/ to rebuild them.
+goto :dist_done
+:dist_rebuild
+echo Screens need rebuilding: %DIST_REASON%.
+echo Building the screens now. This can take a few minutes...
+pushd frontend
+call npm install
+if errorlevel 1 (
   popd
+  goto :failed
 )
+call npm run build
+if errorlevel 1 (
+  popd
+  goto :failed
+)
+popd
+if exist "packaging\frontend_dist_stamp.py" backend\.venv\Scripts\python.exe packaging\frontend_dist_stamp.py write --root "%CD%" >nul
+echo Screens rebuilt.
+goto :dist_done
+:dist_fresh
+echo Screens check: %DIST_REASON%.
+:dist_done
 
 rem --- Core packages check (marker file: only re-checked in full when ---
 rem --- backend\requirements.txt changes since the last good check)    ---
@@ -150,7 +179,7 @@ for /f "tokens=2 delims=:" %%A in ('ipconfig ^| findstr /c:"IPv4 Address"') do (
 
 echo.
 echo ============================================
-echo  Brochure Generator is starting
+echo  Brochures is starting
 echo ============================================
 echo.
 echo On this PC, your browser will open:
@@ -180,7 +209,7 @@ set "EXITCODE=%ERRORLEVEL%"
 if exist "data\brochure.pid" del "data\brochure.pid" >nul 2>nul
 if not "%EXITCODE%"=="0" (
   echo.
-  echo Brochure Generator stopped with an error ^(code %EXITCODE%^).
+  echo Brochures stopped with an error ^(code %EXITCODE%^).
   echo Please read the message above. Common causes:
   echo  - Port 8000 is already in use: close the other copy, or run
   echo    stop-windows.bat first, then try again.
@@ -190,7 +219,7 @@ if not "%EXITCODE%"=="0" (
   exit /b %EXITCODE%
 )
 echo.
-echo Brochure Generator has stopped.
+echo Brochures has stopped.
 pause
 exit /b 0
 

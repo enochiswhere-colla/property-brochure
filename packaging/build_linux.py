@@ -3,8 +3,9 @@
 The Linux package is the frozen sidecar + resources with a launcher
 that starts the server and opens the browser (same UI/features; the
 Tauri shell is used on Windows/macOS builds from CI, and can wrap this
-same sidecar on Linux too). Data lives in ~/.local/share/PropertyBrochure
-so updates never touch user data.
+same sidecar on Linux too). Data lives in
+~/.local/share/PropertyBrochure/data (folder name kept from older
+versions so updates keep existing data and never touch user data).
 
 Usage: python packaging/build_linux.py [--out DIR]
 Requires: appimagetool on PATH or APPIMAGETOOL env (AppImage only),
@@ -30,9 +31,14 @@ _ARCH = {"x86_64": ("amd64", "x86_64"), "amd64": ("amd64", "x86_64"),
 DEB_ARCH, APPIMAGE_ARCH = _ARCH.get(platform.machine().lower(),
                                     (platform.machine().lower(),) * 2)
 
+# Internal Linux identifiers (package name, Exec/Icon, lib path,
+# .desktop file name) keep the old "property-brochure" spelling on
+# purpose: renaming the .deb package would break upgrades from
+# existing installs. Only user-facing labels (Name=, output file
+# names) use the plain "Brochures" label.
 DESKTOP = """[Desktop Entry]
 Type=Application
-Name=Property Brochure
+Name=Brochures
 Comment=Turn a property listing into a professional PDF brochure
 Exec=property-brochure
 Icon=property-brochure
@@ -41,7 +47,7 @@ Terminal=false
 """
 
 LAUNCHER = """#!/bin/sh
-# Property Brochure launcher: starts the bundled server, opens browser.
+# Brochures launcher: starts the bundled server, opens browser.
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 exec "$DIR/lib/property-brochure/brochure-server" --open-browser "$@"
 """
@@ -116,7 +122,7 @@ def build_deb(out: Path, stage: Path) -> Path | None:
     (control / "control").write_text(
         "Package: property-brochure\n"
         f"Version: {VERSION}\nSection: office\nPriority: optional\n"
-        f"Architecture: {DEB_ARCH}\nMaintainer: Property Brochure\n"
+        f"Architecture: {DEB_ARCH}\nMaintainer: Brochures\n"
         # Bundled Chromium + frozen Python runtime libraries; without
         # Depends a clean machine installs a .deb that cannot start.
         "Depends: libc6, libstdc++6, libnss3, libnspr4, libatk1.0-0, "
@@ -131,7 +137,7 @@ def build_deb(out: Path, stage: Path) -> Path | None:
     fix_perms(root)
     for d in [root, control]:
         d.chmod(0o755)
-    deb = out / "PropertyBrochure-linux.deb"
+    deb = out / "Brochures-linux.deb"
     subprocess.run(["dpkg-deb", "--build", "--root-owner-group",
                     "-Zxz", str(root), str(deb)], check=True)
     return deb
@@ -142,7 +148,7 @@ def build_appimage(out: Path, stage: Path) -> Path | None:
     if not tool:
         print("WARN: appimagetool missing, skipping .AppImage")
         return None
-    appdir = stage / "PropertyBrochure.AppDir"
+    appdir = stage / "Brochures.AppDir"
     if appdir.exists():
         shutil.rmtree(appdir)
     stage_app_tree(appdir / "usr")
@@ -154,7 +160,7 @@ def build_appimage(out: Path, stage: Path) -> Path | None:
     if icon:
         shutil.copy2(icon, appdir / "property-brochure.png")
     fix_perms(appdir)
-    img = out / "PropertyBrochure-linux.AppImage"
+    img = out / "Brochures-linux.AppImage"
     env = dict(os.environ, ARCH=APPIMAGE_ARCH)
     subprocess.run([tool, "--no-appstream", str(appdir), str(img)],
                    check=True, env=env)

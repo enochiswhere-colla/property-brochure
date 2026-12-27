@@ -86,16 +86,23 @@ describe('extraction result screen', () => {
     expect(screen.getByText('7')).toBeInTheDocument();
     expect(screen.getByText('Bedrooms')).toBeInTheDocument();
   });
-  it('failure shows restriction note and alternatives that fire', () => {
+  it('failure shows plain why and same-screen alternatives that fire', () => {
     const onAlt = vi.fn();
     render(<ExtractionResultPanel meta={failureMeta(
       {code: 'blocked', message: 'Site blocked automated access'}, 'url',
       'https://blocked.example/x')} onAlternative={onAlt} />);
-    expect(screen.getByText(/not bypassed/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', {name: /Paste the listing text/}));
-    expect(onAlt).toHaveBeenCalledWith('paste');
-    fireEvent.click(screen.getByRole('button', {name: /Enter details by hand/}));
-    expect(onAlt).toHaveBeenCalledWith('manual');
+    expect(screen.getByTestId('restriction-why').textContent)
+      .toMatch(/do not bypass/i);
+    for (const [name, kind] of [
+      [/One-click capture/, 'bookmarklet'],
+      [/Paste the listing text/, 'paste'],
+      [/saved page/i, 'upload'],
+      [/screenshot/i, 'screenshot'],
+      [/Enter details by hand/, 'manual'],
+    ] as const) {
+      fireEvent.click(screen.getByRole('button', {name}));
+      expect(onAlt).toHaveBeenCalledWith(kind);
+    }
   });
   it.each([
     ['paste_text', 'Pasted text'], ['paste_html', 'Pasted page code (HTML)'],

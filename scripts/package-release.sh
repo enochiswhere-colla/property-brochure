@@ -74,9 +74,10 @@ done
 # Screens: ship the prebuilt copy so Windows first-run needs no Node.
 # Rebuild when the source is newer than the shipped build, so a stale
 # dist can never ship by accident.
-if [ -f frontend/dist/index.html ] && [ -n "$(find frontend/src frontend/public frontend/index.html -newer frontend/dist/index.html -print -quit 2>/dev/null)" ]; then
-  echo "frontend/dist is older than the source — rebuilding..."
+if ! python3 packaging/frontend_dist_stamp.py check >/dev/null 2>&1; then
+  echo "frontend/dist is stale or unstamped — rebuilding..."
   (cd frontend && npm run build)
+  python3 packaging/frontend_dist_stamp.py write
   rm -rf "$PKG/frontend/dist" && cp -r frontend/dist "$PKG/frontend/dist"
 fi
 if [ -f "$PKG/frontend/dist/index.html" ]; then

@@ -123,6 +123,7 @@ describe('photo cleaning (watermark) UI', () => {
     expect(onState).toHaveBeenCalledWith(expect.objectContaining({
       choices: expect.objectContaining({'7': 'original'}),
     }));
+    fireEvent.click(screen.getByLabelText(/I own this photo or have permission/));
     fireEvent.click(screen.getByRole('button', {name: /Use cleaned photo/}));
     await waitFor(() => expect(apiMock).toHaveBeenCalledWith('/images/7/use-cleaned', expect.anything()));
   });
@@ -140,6 +141,7 @@ describe('photo cleaning (watermark) UI', () => {
     const img = {...flaggedImg, clean_status: 'none', cleaned_url: undefined};
     render(<ImageCleanPanel img={img} lang="en" autoCleanAll
       state={emptyCleanState()} onState={onState} onImageChange={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText(/I own this photo or have permission/));
     fireEvent.click(screen.getByRole('button', {name: /Clean this photo/}));
     await waitFor(() => expect(onState).toHaveBeenCalledWith(
       expect.objectContaining({unavailable: true})));
@@ -199,7 +201,7 @@ describe('screenshot reading (OCR)', () => {
     fireEvent.change(screen.getByLabelText(/Choose screenshot/), {target: {files: [file]}});
     const box = await screen.findByLabelText(/Words we found/);
     expect((box as HTMLTextAreaElement).value).toContain('5 Marla house');
-    expect(ocrMock).toHaveBeenCalledWith(file, 'eng+urd', expect.any(Function));
+    expect(ocrMock).toHaveBeenCalledWith(file, 'eng', expect.any(Function), expect.any(AbortSignal)); // English first; Urdu only when selected/detected
     fireEvent.click(screen.getByRole('button', {name: /Use these words/}));
     expect(onUseTexts).toHaveBeenCalledWith([expect.stringContaining('PKR 1.8 Crore')]);
   });

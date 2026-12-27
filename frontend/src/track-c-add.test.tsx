@@ -24,6 +24,10 @@ beforeEach(() => {
   apiMock.mockReset();
   apiMock.mockImplementation(async (path: string) => {
     if (path === '/profiles' || path === '/templates' || path === '/settings') return [];
+    if (path === '/extract/url') {
+      throw Object.assign(new Error('This site blocks direct reading'),
+        {code: 'access_restricted'});
+    }
     return {id: 'p1', images: [], warnings: [], conflicts: [],
       features: [], amenities: [], nearby: [],
       fields: {title: {value: 'Nice House', confidence: 1, source: 'manual'}}};
@@ -82,7 +86,12 @@ describe('Track C: one Add-property box, no duplicates under Other ways', () => 
     renderCreate();
     const box = screen.getByLabelText('Add a property') as HTMLTextAreaElement;
     fireEvent.change(box, {target: {value: 'https://www.zameen.com/Property/x-1.html'}});
-    const notice = screen.getByTestId('blocked-link-notice');
+    expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'Read this'}));
+    expect(await screen.findByTestId('searching-link-notice'))
+      .toBeInTheDocument();
+    const notice = await screen.findByTestId('blocked-link-notice',
+      {}, {timeout: 4000});
     fireEvent.click([...notice.querySelectorAll('button')]
       .find((b) => b.textContent?.includes('Paste the listing text'))!);
     await waitFor(() => expect(document.activeElement).toBe(box));
@@ -95,29 +104,29 @@ describe('Track C: one Add-property box, no duplicates under Other ways', () => 
   });
 });
 
-describe('Track C: clear refused-link text (EN + Urdu)', () => {
-  it('smart box says upfront which sites refuse direct reading and what one click does', () => {
+describe('Track C: clear link-check text (EN + Urdu)', () => {
+  it('smart box says press Read, we search/check, one-click way if refused', () => {
     render(<SmartAddBox onRoute={vi.fn()} onFiles={vi.fn()} onAlternative={vi.fn()} />);
     const note = screen.getByTestId('link-refused-note');
     for (const site of ['Zameen', 'Graana', 'OLX', 'PropertyOnline']) {
       expect(note.textContent).toContain(site);
     }
-    expect(note.textContent).toMatch(/terms/i);
+    expect(note.textContent).toMatch(/search and check/i);
     expect(note.textContent).toMatch(/Send open page/);
-    expect(note.textContent).toMatch(/one click/i);
-    expect(note.textContent).toMatch(/details and photos/i);
-    expect(note.textContent).toMatch(/Check details/);
+    expect(note.textContent).toMatch(/one-click/i);
+    // No refusal before searching.
+    expect(note.textContent).not.toMatch(/refuse direct link reading —/i);
   });
 
   it('the standalone link box (dashboard / setup) carries the same clear text', () => {
     render(<PropertyLinkBox onStart={vi.fn()} onAlternative={vi.fn()} />);
     const note = screen.getByTestId('link-refused-note');
     expect(note.textContent).toContain('Zameen');
+    expect(note.textContent).toMatch(/search and check/i);
     expect(note.textContent).toMatch(/Send open page/);
-    expect(note.textContent).toMatch(/Check details/);
   });
 
-  it('Urdu note names the sites, Send open page and Check details in Urdu', () => {
+  it('Urdu note names the sites and Send open page in Urdu', () => {
     applyLang('ur');
     useStore.setState({lang: 'ur'});
     render(<SmartAddBox onRoute={vi.fn()} onFiles={vi.fn()} onAlternative={vi.fn()} />);
@@ -125,14 +134,15 @@ describe('Track C: clear refused-link text (EN + Urdu)', () => {
     expect(note.textContent).toContain('Zameen');
     expect(note.textContent).toContain('PropertyOnline');
     expect(note.textContent).toContain('کھلا صفحہ بھیجیں');
-    expect(note.textContent).toContain('تفصیلات جانچیں');
+    expect(note.textContent).toContain('تلاش');
     expect(note.textContent).not.toContain('Send open page');
   });
 
   it('new strings exist in both languages and differ', () => {
     const en = resources.en.translation as any;
     const ur = resources.ur.translation as any;
-    for (const k of ['linkRefusedNote']) {
+    for (const k of ['linkRefusedNote', 'searchingLinkTitle',
+      'searchingLinkBody', 'searchingBtn', 'searchingLinkFailed']) {
       expect(en[k], k).toBeTruthy();
       expect(ur[k], k).toBeTruthy();
       expect(ur[k], k).not.toBe(en[k]);
@@ -206,7 +216,7 @@ describe('Track C: photo ops UI on Check details', () => {
 });
 
 describe('Track C: shared/dashboard link prefills the smart box', () => {
-  it('initialValue link is in the box, ready to read; blocked one shows the notice at once', () => {
+  it('initialValue link is in the box, ready to read; blocked one searches first', async () => {
     const {unmount} = render(<SmartAddBox initialValue="https://example.com/house/1"
       onRoute={vi.fn()} onFiles={vi.fn()} onAlternative={vi.fn()} />);
     expect((screen.getByLabelText('Add a property') as HTMLTextAreaElement).value)
@@ -215,6 +225,11 @@ describe('Track C: shared/dashboard link prefills the smart box', () => {
     unmount();
     render(<SmartAddBox initialValue="https://www.zameen.com/Property/x.html"
       onRoute={vi.fn()} onFiles={vi.fn()} onAlternative={vi.fn()} />);
-    expect(screen.getByTestId('blocked-link-notice')).toBeInTheDocument();
+    expect(screen.queryByTestId('blocked-link-notice')).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'Read this'}));
+    expect(await screen.findByTestId('searching-link-notice'))
+      .toBeInTheDocument();
+    expect(await screen.findByTestId('blocked-link-notice',
+      {}, {timeout: 4000})).toBeInTheDocument();
   });
 });

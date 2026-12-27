@@ -12,7 +12,8 @@ Contract:
 
 - Port: prefers 8000 (phone bookmarklet/app expectations), falls back to
   a free port; --port 0 means "8000 if free, else any free port".
-- Data dir default: OS app-data folder /PropertyBrochure/data, separate
+- Data dir default: OS app-data folder /PropertyBrochure/data (folder
+  name kept from older versions so updates keep existing data), separate
   from the app so updates never touch user data. If that folder is new
   and a legacy data folder (./data, <exe>/data, backend/data) containing
   a database exists, it is copied (never moved/deleted) on first run.
@@ -44,6 +45,10 @@ def default_data_dir() -> Path:
         base = Path.home() / "Library" / "Application Support"
     else:
         base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    # Folder name kept from older versions on purpose: changing it
+    # would orphan existing installs' data on update. It is an
+    # internal path, not a user-facing product name. The desktop
+    # shell (desktop/src-tauri/src/main.rs) uses the same folder.
     return base / "PropertyBrochure" / "data"
 
 
@@ -124,11 +129,11 @@ def announce_ready(port: int, ready_file: str, open_browser: bool) -> None:
         # Never write a ready file (or open a browser) for a server
         # that did not answer: the desktop shell and smoke scripts
         # treat the ready file as proof the engine is up.
-        print(f"Property Brochure did not become healthy at {url} "
+        print(f"Brochures did not become healthy at {url} "
               "within 120s; not signalling ready.", flush=True)
         return
     info = {"port": port, "url": url, "lan_url": f"http://{lan_ip()}:{port}"}
-    print(f"Property Brochure running at {url}  (phone: {info['lan_url']})", flush=True)
+    print(f"Brochures running at {url}  (phone: {info['lan_url']})", flush=True)
     if ready_file:
         p = Path(ready_file)
         p.parent.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,9 @@ export type ExtractionMeta = {
   fields_count: number; photos_count: number; missing: string[];
   conflicts: any[]; error_code: string; error_message: string;
   warnings: string[];
+  // Plain-words restriction reason from the server (site_terms |
+  // robots | bot_wall | login_wall | rate_limit | http_block).
+  block_type?: string;
   // Photos the import could not bring in, with plain reason codes
   // (from capture photo_failures / server extraction metadata).
   photo_failures?: PhotoFailure[];
@@ -99,6 +102,7 @@ export function normalizeExtraction(payload: any, fallbackMethod = ''): Extracti
     conflicts: Array.isArray(conflicts) ? conflicts : [],
     error_code: meta.error_code || meta.code || '',
     error_message: meta.error_message || meta.error || '',
+    block_type: meta.block_type || '',
     warnings: meta.warnings || property?.warnings || [],
     photo_failures: normalizePhotoFailures(
       meta.photo_failures ?? meta.photoFailures
@@ -107,13 +111,44 @@ export function normalizeExtraction(payload: any, fallbackMethod = ''): Extracti
 }
 
 export function classifyErrorCode(code: string, message = ''): ExtractionStatus {
+  const c = String(code || '').toLowerCase();
   const s = `${code} ${message}`.toLowerCase();
   if (/invalid|bad_url|not_http|ssrf|private|malformed/.test(s)) return 'invalid_url';
-  if (/blocked|access|403|401|429|robots|captcha|login|paywall|policy|forbidden|restricted|terms/.test(s)) {
+  // Fetch/render/server problems are reading problems, never claimed
+  // as the site blocking us (even when the message says so in words).
+  if (['fetch_timeout', 'fetch_failed', 'render_failed', 'timeout',
+    'network_error', 'too_many_redirects', 'too_large'].includes(c)
+    || /^http_(404|410|5\d\d)$/.test(c)
+    || /did not answer|connection (failed|problem|refused)|rendering failed|could not be rendered/.test(s)) {
+    return 'failed';
+  }
+  if (c === 'access_restricted'
+    || /blocked|access|403|401|429|robots|captcha|login|paywall|policy|forbidden|restricted|terms/.test(s)) {
     return 'access_restricted';
   }
   if (/unsupported|not_supported|unknown_site/.test(s)) return 'unsupported';
   return 'failed';
+}
+
+/** Localized progress stage for a permitted-URL extract job, from the
+ * backend progress message (progress % as fallback). */
+export function jobStageKey(message = '', progress = 0): string {
+  const m = String(message || '').toLowerCase();
+  if (/searching|checking the site|checking the link/.test(m)) return 'stageSearching';
+  if (/fetching|downloading/.test(m)) return 'stageFetching';
+  if (/rendering|opening the listing page in a browser|read more/.test(m)) return 'stageRendering';
+  if (/scrolling|collecting/.test(m)) return 'stageCollecting';
+  if (/checking values|conflicts/.test(m)) return 'stageChecking';
+  if (/saving|details ready/.test(m)) return 'stageSaving';
+  if (/reading/.test(m)) return 'stageReading';
+  if (/slow down|rate limit/.test(m)) return 'stageFetching';
+  if (progress >= 90) return 'stageSaving';
+  if (progress >= 85) return 'stageChecking';
+  if (progress >= 55) return 'stageCollecting';
+  if (progress >= 28) return 'stageRendering';
+  if (progress >= 20) return 'stageReading';
+  if (progress >= 10) return 'stageFetching';
+  return 'stageSearching';
 }
 
 export function failureMeta(error: any, method: string, url = ''): ExtractionMeta {
@@ -141,6 +176,7 @@ export function failureMeta(error: any, method: string, url = ''): ExtractionMet
       error_code: String(meta.error_code || code),
       error_message: [detail, error?.fix && !detail.includes(error.fix)
         ? error.fix : ''].filter(Boolean).join(' '),
+      block_type: String(meta.block_type || normalized.block_type || ''),
     };
   }
   return {
@@ -149,6 +185,7 @@ export function failureMeta(error: any, method: string, url = ''): ExtractionMet
     fields_count: 0, photos_count: 0, missing: [...EXPECTED_FIELDS],
     conflicts: [], error_code: code,
     error_message: [message, error?.fix].filter(Boolean).join(' '), warnings: [],
+    block_type: String(error?.block_type || ''),
   };
 }
 
@@ -892,7 +929,7 @@ export function parseImageUploadResult(data: any): {images: any[]; errors: strin
   return {images: Array.isArray(images) ? images : [], errors};
 }
 
-// --- Instant blocked-link notice + one smart Add-property box -------------
+// --- Blocked-link detection (searching-first) + one smart Add box --------
 // Friend prompt 2026-12-26 B: these sites' terms block direct reading
 // (backend SITE_TABLE policy gate). The user must be told the moment such
 // a link is entered/pasted — before any submit or server wait — and
@@ -1010,7 +1047,7 @@ function looksLikeCaptureJson(text: string): boolean {
  * link with a few words around it), listing text, page HTML, or a
  * capture JSON. A blocked-site link inside real listing text stays
  * text — the text itself can be read; only a link-only entry gets the
- * instant blocked notice. */
+ * searching-first blocked-link attempt on Start/Read. */
 export function classifySmartInput(input: string): SmartInput {
   const text = (input || '').trim();
   if (!text) return {kind: 'empty'};

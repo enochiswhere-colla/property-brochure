@@ -16,7 +16,8 @@ FIX29 = Path(__file__).parent / "fixtures" / "v29"
 def test_classify_block_types():
     assert classify_block("", 429) == "rate_limit"
     assert classify_block("", 401) == "login_wall"
-    assert classify_block("", 403) == "bot_wall"
+    # A bare 403 is an access refusal, not proof of a bot check.
+    assert classify_block("", 403) == "http_block"
     assert classify_block("<html><title>Just a moment...</title><body>checking</body></html>", 200) in ("bot_wall", None)
     assert classify_block("<html><body><h1>5 Marla House</h1><p>PKR 2.5 Crore</p></body></html>", 200) is None
 
