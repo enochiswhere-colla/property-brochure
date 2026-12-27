@@ -1,6 +1,6 @@
 import {useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
-import {ShieldCheck, Check, AlertTriangle, Loader2, Replace, Sparkles, GraduationCap} from 'lucide-react';
+import {ShieldCheck, Check, AlertTriangle, Loader2, Replace, Sparkles, GraduationCap, X} from 'lucide-react';
 import {api, errToast} from '../lib/api';
 import {fmtNum} from '../lib/utils';
 import {
@@ -26,6 +26,14 @@ import {AuthImg} from './authimg';
 // to an honest on-device mark when the server cannot store it yet.
 
 const isMissing = (e: any) => e?.status === 404 || e?.status === 405;
+
+// Consistent progress math (Agent B): clamped 0..100, never NaN, shared
+// by the checker bar and tests. Cancel buttons below abort the actual
+// request (AbortController) or call the parent's job-cancel handler.
+export function progressPercent(done: number, total: number): number {
+  if (!total || total <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+}
 
 const CHIP_KEY: Record<CheckerStatus, string> = {
   clean: 'chipClean', replaced: 'chipReplaced',
@@ -71,10 +79,11 @@ export function CheckerStatusChip({img, lang}: {img: any; lang: string}) {
   );
 }
 
-export function CheckerSection({images, lang, filter, onFilter, enhance, onEnhance, enhanceNote}: {
+export function CheckerSection({images, lang, filter, onFilter, enhance, onEnhance, enhanceNote, onCancel, cancelling}: {
   images: any[]; lang: string;
   filter: CheckerFilter; onFilter: (f: CheckerFilter) => void;
   enhance: boolean; onEnhance: (v: boolean) => void; enhanceNote?: string;
+  onCancel?: () => void; cancelling?: boolean;
 }) {
   const {t} = useTranslation();
   const c = checkerCounts(images);
@@ -114,11 +123,17 @@ export function CheckerSection({images, lang, filter, onFilter, enhance, onEnhan
           </p>
           <div className="h-2.5 rounded bg-slate-200 dark:bg-slate-700 mt-1.5" role="progressbar"
             aria-valuemin={0} aria-valuemax={100}
-            aria-valuenow={c.total ? Math.round((c.done / c.total) * 100) : 0}
+            aria-valuenow={progressPercent(c.done, c.total)}
             aria-label={t('checkerProgress', {done: c.done, total: c.total})}>
             <div className="h-full rounded bg-brand-600 transition-all"
-              style={{width: `${c.total ? Math.round((c.done / c.total) * 100) : 0}%`}} />
+              style={{width: `${progressPercent(c.done, c.total)}%`}} />
           </div>
+          {onCancel && (
+            <button type="button" className="btn2 mt-2" disabled={!!cancelling}
+              onClick={onCancel}>
+              <X size={15} aria-hidden />{cancelling ? t('loading') : t('cancelJob')}
+            </button>
+          )}
         </div>
       ) : c.total > 0 && c.done >= c.total && (
         <p className="text-sm font-semibold text-emerald-700 dark:text-emerald-300 mt-3" role="status">
@@ -171,7 +186,8 @@ export function ReplaceOriginalPanel({img, lang, onImageChange}: {
   const {t} = useTranslation();
   const s = deriveCheckerState(img);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [phase, setPhase] = useState<'idle' | 'busy' | 'done' | 'low' | 'unavailable'>('idle');
+  const [phase, setPhase] = useState<'idle' | 'busy' | 'done' | 'low' | 'unavailable' | 'cancelled'>('idle');
+  const ctrlRef = useRef<AbortController | null>(null);
   const [matchPct, setMatchPct] = useState<number | null>(s.matchConfidencePct);
 
   const applyResult = (d: any) => {
@@ -188,12 +204,15 @@ export function ReplaceOriginalPanel({img, lang, onImageChange}: {
 
   const send = async (body: any, json = false) => {
     setPhase('busy');
+    const ctrl = new AbortController(); ctrlRef.current = ctrl;
     try {
       const d = await api(`/images/${img.id}/replace-original`,
-        {method: 'POST', body: json ? JSON.stringify(body) : body});
+        {method: 'POST', body: json ? JSON.stringify(body) : body, signal: ctrl.signal});
+      if (ctrl.signal.aborted) { setPhase('cancelled'); return; }
       applyResult(d);
     } catch (e: any) {
-      if (isMissing(e)) setPhase('unavailable');
+      if (ctrl.signal.aborted) setPhase('cancelled');
+      else if (isMissing(e)) setPhase('unavailable');
       else if (e?.status === 422 || e?.code === 'low_match') setPhase('low');
       else { setPhase('idle'); errToast(e); }
     }
@@ -207,7 +226,7 @@ export function ReplaceOriginalPanel({img, lang, onImageChange}: {
   };
 
   if (phase === 'unavailable') return null; // dead on this server: hide, don't advertise
-  if (!s.needsReplacement && phase === 'idle') return null;
+  if (!s.needsReplacement && (phase === 'idle' || phase === 'cancelled')) return null;
   return (
     <div className="mt-3 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 p-3" data-testid="replace-panel">
       <p className="font-bold text-sm flex items-center gap-1.5">
@@ -240,6 +259,12 @@ export function ReplaceOriginalPanel({img, lang, onImageChange}: {
             onClick={() => fileRef.current?.click()}>
             {phase === 'busy' ? t('replaceChecking') : t('replaceBtn')}
           </button>
+          {phase === 'busy' && (
+            <button type="button" className="btn2 !px-3"
+              onClick={() => ctrlRef.current?.abort()}>
+              <X size={15} aria-hidden />{t('cancelJob')}
+            </button>
+          )}
           <input ref={fileRef} type="file" accept="image/*" className="sr-only"
             aria-label={t('replaceChoose')}
             onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; onFile(f); }} />
@@ -257,14 +282,18 @@ export function TeachLogoPanel({img, onImageChange}: {
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
   const [hidden, setHidden] = useState(false);
+  const ctrlRef = useRef<AbortController | null>(null);
 
   const teachRemove = async () => {
     setBusy('remove'); setNote('');
+    const ctrl = new AbortController(); ctrlRef.current = ctrl;
     try {
       const fd = new FormData(); fd.append('image_id', String(img.id));
-      await api('/watermark/old-logo/extract', {method: 'POST', body: fd});
+      await api('/watermark/old-logo/extract', {method: 'POST', body: fd, signal: ctrl.signal});
+      if (ctrl.signal.aborted) return;
       setNote(t('teachRemoveDone'));
     } catch (e: any) {
+      if (ctrl.signal.aborted) return;
       if (isMissing(e)) setHidden(true);
       else if (e?.status === 422 || e?.code === 'logo_not_found') setNote(t('teachFailed'));
       else errToast(e);
@@ -273,9 +302,11 @@ export function TeachLogoPanel({img, onImageChange}: {
 
   const teachKeep = async () => {
     setBusy('keep'); setNote('');
+    const ctrl = new AbortController(); ctrlRef.current = ctrl;
     try {
       const d = await api(`/images/${img.id}`,
-        {method: 'PATCH', body: JSON.stringify({wm_class: 'own_branding'})});
+        {method: 'PATCH', body: JSON.stringify({wm_class: 'own_branding'}), signal: ctrl.signal});
+      if (ctrl.signal.aborted) return;
       const merged = {...img, ...(d?.image || d || {})};
       if (merged.wm_class === 'own_branding') {
         onImageChange(merged); setNote(t('teachKeepDone'));
@@ -287,6 +318,7 @@ export function TeachLogoPanel({img, onImageChange}: {
         setNote(t('teachKeepLocal'));
       }
     } catch (e: any) {
+      if (ctrl.signal.aborted) return;
       if (isMissing(e)) {
         onImageChange({...img, wm_class: 'own_branding'});
         setNote(t('teachKeepLocal'));
@@ -309,6 +341,12 @@ export function TeachLogoPanel({img, onImageChange}: {
         <button type="button" className="btn2 !px-3" disabled={!!busy} onClick={teachKeep}>
           {busy === 'keep' && <Loader2 size={15} className="animate-spin" aria-hidden />}{t('teachKeep')}
         </button>
+        {!!busy && (
+          <button type="button" className="btn2 !px-3"
+            onClick={() => ctrlRef.current?.abort()}>
+            <X size={15} aria-hidden />{t('cancelJob')}
+          </button>
+        )}
       </div>
       {note && <p className="text-sm font-semibold text-emerald-700 dark:text-emerald-300 mt-2" role="status">{note}</p>}
     </div>

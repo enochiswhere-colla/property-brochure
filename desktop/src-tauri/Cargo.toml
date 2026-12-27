@@ -1,8 +1,7 @@
 [package]
-name = "property-brochure"
-version = "3.3.0"
-description = "Property Brochure desktop shell (Tauri) around the brochure-server sidecar"
-authors = ["Property Brochure"]
+name = "brochures"
+version = "3.4.0"
+description = "Brochures desktop shell (Tauri) around the brochure-server sidecar"
 edition = "2021"
 rust-version = "1.77"
 

@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Native Wrapper Feasibility
+# Brochures — Native Wrapper Feasibility
 
 Phase 7 feasibility record (researched 2026-12-18). Question: after the
 installable PWA (v1), is it worth wrapping the same frontend in Tauri

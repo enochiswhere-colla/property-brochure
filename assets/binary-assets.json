@@ -43,6 +43,27 @@
    ]
   },
   {
+   "path": "extension/icons/icon128.png",
+   "sha256": "1454a5ad9c7e3a22c8cacf12136997aa49cb1b087cf8008873014343fcc5e25c",
+   "parts": [
+    "assets/parts/extension__icons__icon128.png.b64"
+   ]
+  },
+  {
+   "path": "extension/icons/icon16.png",
+   "sha256": "098900d3f3d89180742b7a87fb1486978d089b3ebe03ad48a6b307e980b20e02",
+   "parts": [
+    "assets/parts/extension__icons__icon16.png.b64"
+   ]
+  },
+  {
+   "path": "extension/icons/icon48.png",
+   "sha256": "d6d1d369704836c381d74f671fe32b5a8289cb13152ade3fe8d546fa233087f4",
+   "parts": [
+    "assets/parts/extension__icons__icon48.png.b64"
+   ]
+  },
+  {
    "path": "frontend/public/icons/apple-touch-icon.png",
    "sha256": "373389708ea6da5192dab1d8f1fe9ee4928912ec951512122672c1f6a5c196e3",
    "parts": [

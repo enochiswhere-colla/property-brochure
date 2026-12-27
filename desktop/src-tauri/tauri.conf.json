@@ -34,7 +34,7 @@
         "section": "utils"
       }
     },
-    "longDescription": "Property Brochure turns a property listing link, pasted text, screenshot or manual details into a polished brochure PDF. It runs entirely on this computer; your data stays in your user profile.",
+    "longDescription": "Brochures turns a property listing link, pasted text, screenshot or manual details into a polished brochure PDF. It runs entirely on this computer; your data stays in your user profile.",
     "macOS": {
       "dmg": {
         "appPosition": {
@@ -52,13 +52,13 @@
       },
       "minimumSystemVersion": "11.0"
     },
-    "publisher": "Property Brochure",
     "resources": {
+      "../../extension": "extension",
       "../../frontend/dist": "frontend/dist",
       "../../templates": "templates",
       "resources/chromium": "browsers",
-      "resources/sidecar": "sidecar",
-      "resources/models": "models"
+      "resources/models": "models",
+      "resources/sidecar": "sidecar"
     },
     "shortDescription": "Create professional property brochures from a listing link",
     "targets": [
@@ -75,16 +75,16 @@
         "languages": [
           "English"
         ],
-        "startMenuFolder": "Property Brochure",
+        "startMenuFolder": "Brochures",
         "uninstallerIcon": "icons/icon.ico"
       },
       "webviewInstallMode": {
-        "type": "embedBootstrapper",
-        "silent": true
+        "silent": true,
+        "type": "embedBootstrapper"
       }
     }
   },
   "identifier": "app.brochures.desktop",
-  "productName": "Property Brochure",
-  "version": "3.3.0"
+  "productName": "Brochures",
+  "version": "3.4.0"
 }

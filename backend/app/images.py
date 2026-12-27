@@ -1,4 +1,4 @@
-import io, math
+import io, math, os, uuid
 from pathlib import Path
 from PIL import Image, ImageOps, ImageFilter
 from . import config
@@ -63,7 +63,8 @@ def process_image(data: bytes, dest_dir: Path, stem: str) -> dict:
     warnings = []
     if work.width < 800 or work.height < 600:
         warnings.append(f"Low resolution ({work.width}×{work.height}); may look soft in print.")
-    if blur_score(work) < 60:
+    sharpness = blur_score(work)
+    if sharpness < 60:
         warnings.append("Photo may be blurry (low edge detail).")
     # Watermark FYI heuristic: edge-dense corners can indicate overlay text.
     # The auto-clean check runs separately and removes logos only with
@@ -83,13 +84,28 @@ def process_image(data: bytes, dest_dir: Path, stem: str) -> dict:
     thumb.save(thumb_path, "JPEG", quality=80)
     return {"original": orig_path, "optimized": opt_path, "thumb": thumb_path,
             "width": work.width, "height": work.height, "bytes": opt_path.stat().st_size,
-            "warnings": warnings, "phash": phash(work)}
+            "warnings": warnings, "phash": phash(work),
+            "blur_score": sharpness,
+            "mean_color": [round(c, 1) for c in
+                           work.resize((1, 1)).getpixel((0, 0))]}
+
+def atomic_save_jpeg(img: Image.Image, dest: Path, quality: int = 90) -> Path:
+    """JPEG via unique temp + os.replace: readers never see a
+    half-written photo during a transform/clean race."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        img.save(tmp, "JPEG", quality=quality)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dest
 
 def make_thumb(src: Path, dest: Path) -> Path:
     img = Image.open(src).convert("RGB")
     img.thumbnail((480, 480))
-    img.save(dest, "JPEG", quality=80)
-    return dest
+    return atomic_save_jpeg(img, dest, quality=80)
 
 def _crop_number(crop: dict, key: str, default: float) -> float:
     v = crop.get(key, default)
@@ -116,5 +132,5 @@ def transform_image(src: Path, dest: Path, rotate: int = 0, crop: dict | None = 
         img = img.crop((x, y, x + w, y + h))
     if rotate:
         img = img.rotate(-int(rotate), expand=True)
-    img.save(dest, "JPEG", quality=90)
+    atomic_save_jpeg(img, dest, quality=90)
     return img.width, img.height

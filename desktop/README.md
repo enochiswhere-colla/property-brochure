@@ -1,6 +1,6 @@
-# Property Brochure — desktop app (Tauri shell)
+# Brochures — desktop app (Tauri shell)
 
-This folder turns Property Brochure into a normal installable app:
+This folder turns Brochures into a normal installable app:
 double-click the icon, a window opens, no terminal, no browser tab to
 manage. It is a thin [Tauri 2](https://v2.tauri.app) shell around the
 existing application — no backend, frontend or template code lives here.
@@ -8,7 +8,7 @@ existing application — no backend, frontend or template code lives here.
 ## How it works
 
 ```
-Property Brochure.exe / .app / AppImage
+Brochures.exe / .app / AppImage
 ├── desktop shell (this folder, Rust)
 │     shows a splash window, starts the engine, then points the
 │     window at http://127.0.0.1:<port>

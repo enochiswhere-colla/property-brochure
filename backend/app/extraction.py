@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 from . import config
 from .utils import field, normalize_digits, convert_area
 from . import parser as rule_parser
+from . import screenshot_ocr
 
 ADAPTER_VERSION = "1.3"
 _cache: dict = {}; _cache_lock = threading.Lock()
@@ -22,9 +23,11 @@ _robots_cache: dict = {}; _host_public_cache: dict = {}
 MIN_DOMAIN_INTERVAL = 2.0  # seconds between requests to same domain
 MAX_HTML_BYTES = 5 * 1024 * 1024
 MAX_CACHE_ENTRIES = 50
-ALTERNATIVES_FIX = ("Open the listing in your browser and click the one-click "
-                    "“Send to Brochure” button on that page — everything else is "
-                    "automatic, no copying. Or save the page (Ctrl+S) and upload it. "
+ALTERNATIVES_FIX = ("Open the listing in your browser and use the one-click "
+                    "“Send open page” capture on that page — everything else is "
+                    "automatic, no copying. Or use a screenshot of the listing, "
+                    "save the page (Ctrl+S) and upload the saved page, paste the "
+                    "listing text, or enter the details by hand (manual). "
                     "We do not bypass logins, CAPTCHAs, robots rules or site terms.")
 
 
@@ -271,7 +274,7 @@ def _robots(url: str):
     cached = _robots_cache.get(host)
     if cached and now - cached[0] < 3600:
         rp, delay = cached[1], cached[2]
-        return (True if rp is None else rp.can_fetch("PropertyBrochure", url)), delay
+        return (True if rp is None else rp.can_fetch("Brochures", url)), delay
     robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
     rp, delay = None, None
     try:
@@ -291,7 +294,7 @@ def _robots(url: str):
                     text = _read_capped(r, 512 * 1024).decode("utf-8", "replace")
                     rp = RobotFileParser(); rp.parse(text.splitlines())
                     try:
-                        delay = rp.crawl_delay("PropertyBrochure")
+                        delay = rp.crawl_delay("Brochures")
                         if delay: delay = min(float(delay), 30.0)
                     except Exception:
                         delay = None
@@ -303,7 +306,7 @@ def _robots(url: str):
     if len(_robots_cache) > 500:
         _robots_cache.clear()
     _robots_cache[host] = (now, rp, delay)
-    return (True if rp is None else rp.can_fetch("PropertyBrochure", url)), delay
+    return (True if rp is None else rp.can_fetch("Brochures", url)), delay
 
 
 class _DenyAll:
@@ -323,30 +326,99 @@ _STRONG_MARKERS = ["verify you are human", "are you a robot", "checking your bro
                    "log in to continue"]
 
 
-def detect_blocked(html: str, status: int) -> str | None:
-    """Strong signals only: a listing page that merely loads a reCAPTCHA
-    script (common on saved pages) is NOT a bot-check page."""
-    if status in (401, 403, 429):
-        return f"The website returned HTTP {status} and did not share the listing publicly."
+def _listing_signal_count(visible: str, title: str, h1: str) -> int:
+    """How much this page already looks like a readable listing. A
+    listing page with a sign-in link and a reCAPTCHA widget (very
+    common) is readable, not a bot/login wall."""
+    text = f"{title} {h1} {visible}"
+    signals = 0
+    if re.search(r"(?i)\b(pkr|rs\.?|usd|aed|\$)\s*[\d,]+"
+                 r"|\b[\d,.]+\s*(crore|lakh|lac)\b", text):
+        signals += 1
+    if re.search(r"(?i)\b\d+\s*(beds?|bedrooms?|baths?|bathrooms?)\b", text):
+        signals += 1
+    if re.search(r"(?i)\b[\d,.]+\s*(marlas?|kanals?|sq\.?\s*(ft|yd)|"
+                 r"square\s+(feet|yards|meters|metres))\b", text):
+        signals += 1
+    if re.search(r"(?i)\b(house|flat|apartment|plot|villa|portion|shop|"
+                 r"office)\b[^.]{0,60}\b(for sale|for rent|to let)\b", text):
+        signals += 1
+    return signals
+
+
+def _wall_kind(html: str) -> str | None:
+    """'bot_wall' / 'login_wall' / None from the VISIBLE page only.
+
+    Script tags (reCAPTCHA loaders, cf-challenge plumbing) never
+    classify a page by themselves, and a page that already shows
+    listing facts is readable even with a sign-in/CAPTCHA widget."""
     soup = _soup(html)
     title = (soup.title.get_text(" ", strip=True) if soup.title else "").lower()
     h1 = " ".join(h.get_text(" ", strip=True) for h in soup.find_all("h1")[:3]).lower()
     for t in soup(["script", "style", "noscript", "svg"]):
         t.decompose()
-    visible = soup.get_text(" ").lower()
-    visible = re.sub(r"\s+", " ", visible).strip()
-    for marker in _STRONG_MARKERS + ["captcha"]:
-        if marker in title or marker in h1:
-            return "The website showed a bot/CAPTCHA or login check. We do not bypass those checks."
-    if "cf-challenge" in (html or "")[:50000].lower() and len(visible) < 3000:
-        return "The website showed a bot/CAPTCHA check. We do not bypass those checks."
+    visible = re.sub(r"\s+", " ", soup.get_text(" ").lower()).strip()
+    if _listing_signal_count(visible, title, h1) >= 2:
+        return None
+    login_markers = ["sign in to continue", "log in to continue",
+                     "sign in to view", "log in to view",
+                     "login to continue", "please log in", "please sign in"]
+    bot_markers = ["verify you are human", "are you a robot",
+                   "checking your browser", "attention required",
+                   "access denied", "bot detection", "unusual traffic",
+                   "please enable javascript and cookies",
+                   "just a moment"]
+    head = f"{title} {h1}"
+    # The heading says what the wall is; body text only counts on a
+    # short wall page (a long listing mentioning these words in prose
+    # or nav is not a wall).
+    for marker in login_markers:
+        if marker in head:
+            return "login_wall"
+    for marker in bot_markers + ["captcha"]:
+        if marker in head:
+            return "bot_wall"
     if len(visible) < 3000:
-        for marker in _STRONG_MARKERS:
+        for marker in login_markers:
             if marker in visible:
-                return "The website showed a bot/CAPTCHA or login check. We do not bypass those checks."
-        if re.search(r"(complete|solve|enter|pass)\s+(the\s+)?captcha", visible):
-            return "The website showed a bot/CAPTCHA check. We do not bypass those checks."
+                return "login_wall"
+        for marker in bot_markers:
+            if marker in visible:
+                return "bot_wall"
+        if re.search(r"(complete|solve|enter|pass)\s+(the\s+)?captcha",
+                     visible):
+            return "bot_wall"
+        if "cf-challenge" in (html or "")[:50000].lower():
+            return "bot_wall"
     return None
+
+
+def detect_blocked(html: str, status: int) -> str | None:
+    """Strong signals only: a listing page that merely loads a reCAPTCHA
+    script or shows a sign-in link is NOT a bot-check page."""
+    if status in (401, 403, 429):
+        return f"The website returned HTTP {status} and did not share the listing publicly."
+    kind = _wall_kind(html)
+    if kind == "login_wall":
+        return "The website showed a login check. We do not bypass those checks."
+    if kind == "bot_wall":
+        return "The website showed a bot/CAPTCHA check. We do not bypass those checks."
+    return None
+
+
+def _fetch_error(exc: Exception) -> FetchError:
+    """A network/fetch problem is a reading problem, never claimed as
+    the site blocking us."""
+    if isinstance(exc, httpx.TimeoutException):
+        return FetchError(
+            "The website did not answer in time, so the listing could "
+            "not be fetched. This is a reading problem; it does not "
+            "mean the site refused us.",
+            fix=ALTERNATIVES_FIX, code="fetch_timeout", status="failed")
+    return FetchError(
+        "The listing page could not be fetched (connection problem). "
+        "This is a reading problem; it does not mean the site refused us.",
+        fix=ALTERNATIVES_FIX, code="fetch_failed", status="failed")
 
 
 def fetch_url(url: str, use_cache: bool = True) -> tuple[str, str]:
@@ -380,11 +452,27 @@ def fetch_url(url: str, use_cache: bool = True) -> tuple[str, str]:
             raise _blocked("robots")
         host = urlparse(current).hostname or ""
         _rate_limit(host, delay)
+        try:
+            return _fetch_hop(url, current)
+        except _Redirect as redir:
+            current = redir.url
+            continue
+    raise FetchError("Too many redirects.", code="too_many_redirects")
+
+
+class _Redirect(Exception):
+    def __init__(self, url):
+        self.url = url
+
+
+def _fetch_hop(original_url, current):
+    """One fetch hop; returns (html, final) or raises _Redirect."""
+    try:
         with http_client(timeout=20, follow_redirects=False,
                           headers={"User-Agent": config.USER_AGENT, "Accept-Language": "en-PK,en;q=0.9,ur;q=0.8", "Accept": "text/html,application/xhtml+xml"}) as c:
             with c.stream("GET", current) as r:
                 if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                    current = urljoin(current, r.headers["location"]); continue
+                    raise _Redirect(urljoin(current, r.headers["location"]))
                 ctype = (r.headers.get("content-type") or "").lower()
                 if r.status_code in (401, 403, 429):
                     raise _blocked(classify_block("", r.status_code) or "http_block")
@@ -400,11 +488,12 @@ def fetch_url(url: str, use_cache: bool = True) -> tuple[str, str]:
         if block:
             raise _blocked(block)
         with _cache_lock:
-            _cache[url] = (time.time(), html, current)
+            _cache[original_url] = (time.time(), html, current)
             while len(_cache) > MAX_CACHE_ENTRIES:
                 _cache.pop(next(iter(_cache)))
         return html, current
-    raise FetchError("Too many redirects.", code="too_many_redirects")
+    except httpx.HTTPError as exc:
+        raise _fetch_error(exc) from exc
 
 
 def render_with_playwright(url: str) -> str:
@@ -572,22 +661,21 @@ _COLLECT_JS = r"""
 
 
 def classify_block(html: str, status: int) -> str | None:
-    """Plain-words block type, or None when the page looks readable."""
+    """Plain-words block type, or None when the page looks readable.
+
+    Honest classification: a bare HTTP 403 is an access refusal
+    (http_block), not proof a bot/CAPTCHA check happened; fetch and
+    render problems never reach here (they are FetchError, not
+    blocked)."""
     if status == 429:
         return "rate_limit"
-    if status in (401,):
+    if status == 401:
         return "login_wall"
     if status == 403:
-        return "bot_wall"
-    msg = detect_blocked(html, status)
-    if not msg:
-        return None
-    low = (html or "")[:80000].lower()
-    if "captcha" in low or "verify you are human" in low or "cf-challenge" in low:
-        return "bot_wall"
-    if "sign in to" in low or "log in to" in low:
-        return "login_wall"
-    return "bot_wall"
+        return "http_block"
+    if status and status >= 400:
+        return None  # 404/5xx etc: a fetch problem, not a block
+    return _wall_kind(html)
 
 
 _BLOCK_MESSAGES = {
@@ -596,7 +684,7 @@ _BLOCK_MESSAGES = {
     "bot_wall": "This website showed a bot/CAPTCHA check to automated reading. We do not bypass those checks.",
     "login_wall": "This listing needs a login to view. We never use your login details.",
     "rate_limit": "This website asked us to slow down (rate limit), so we stopped instead of pushing it.",
-    "http_block": "This website did not share the listing publicly.",
+    "http_block": "This website refused the direct read (HTTP access refusal) and did not share the listing publicly. That does not prove a bot check happened.",
 }
 
 
@@ -837,13 +925,16 @@ def extraction_metadata(site="unknown", adapter="generic", method="url", fields=
     fields_count = sum(1 for k, f in fields.items()
                        if k != "description_original"
                        and isinstance(f, dict) and f.get("value") not in (None, ""))
-    comp = rule_parser.completeness(fields) if completeness is None else completeness
+    comp = rule_parser.completeness(
+        fields, conflicts=conflicts, photos_count=photos_count,
+    ) if completeness is None else completeness
     if status is None:
         if conflicts:
             status = "manual_review"
-        elif comp >= 0.75:
+        elif comp >= 0.75 and photos_count:
             status = "successful"
         elif comp >= 0.35:
+            # No photos yet is at most partial, never "successful".
             status = "partial"
         else:
             status = "manual_review"
@@ -852,6 +943,7 @@ def extraction_metadata(site="unknown", adapter="generic", method="url", fields=
         if isinstance(f, dict) and f.get("value") not in (None, ""):
             provenance[f.get("source") or "unknown"] = provenance.get(f.get("source") or "unknown", 0) + 1
     meta = {"site": site, "adapter": adapter, "method": method, "status": status,
+            "completeness": comp,
             "fields_count": fields_count, "photos_count": int(photos_count or 0),
             "missing": rule_parser.missing_fields(fields),
             "conflicts": conflicts or [],
@@ -989,8 +1081,36 @@ def _finalize(result, method, source_url=""):
                 "was saved from them.")
     _reconcile_per_floor_parts(result)
     fields = result.get("fields") or {}
+    # City/area backstop: a locality read as "city" (Education Town)
+    # must not conflict with the real city (Lahore) when the same
+    # value is the area name and a known-city candidate exists.
+    _area_val = str((fields.get("area_name") or {}).get("value") or "").strip()
+    _city_cands = (result.get("_candidates") or {}).get("city") or []
+    _known = {c.lower() for c in rule_parser.CITIES}
+    if _area_val and any(str(v).strip().lower() == _area_val.lower()
+                         for v in _city_cands) and any(
+            str(v).strip().lower() in _known
+            and str(v).strip().lower() != _area_val.lower()
+            for v in _city_cands):
+        result["_candidates"]["city"] = [
+            v for v in _city_cands
+            if str(v).strip().lower() != _area_val.lower()]
+        result["_candidate_priorities"]["city"] = [
+            e for e in (result.get("_candidate_priorities") or {}).get("city", [])
+            if str(e[0]).strip().lower() != _area_val.lower()]
+        if str((fields.get("city") or {}).get("value") or "").strip().lower() \
+                == _area_val.lower():
+            _real_city = next(
+                str(v) for v in result["_candidates"]["city"]
+                if str(v).strip().lower() in _known)
+            fields["city"] = field(_real_city, "dom",
+                                   result.get("source_url") or "", 0.88,
+                                   original_text=_real_city)
     result["conflicts"] = rule_parser.detect_conflicts(_conflict_candidates(result))
-    result["completeness"] = rule_parser.completeness(fields)
+    _photos = len(result.get("images") or []) \
+        + len(result.get("embedded_images") or [])
+    result["completeness"] = rule_parser.completeness(
+        fields, conflicts=result["conflicts"], photos_count=_photos)
     warnings = list(dict.fromkeys(result.get("warnings") or []))
     if not result["conflicts"]:
         # A previous pass may have flagged a conflict that this pass
@@ -1040,26 +1160,42 @@ _SIMILAR_RE = re.compile(
     r"|\bsponsored\b|\badvertisements?\b", re.I)
 
 
-def _prune_unrelated_sections(soup):
-    """Remove similar/related/recommended/other-listings (and sponsored)
-    sections before any field, text or photo extraction. The block that
-    contains the listing's own <h1> is never pruned."""
-    for el in list(soup.find_all(["section", "div", "aside", "article", "ul", "ol"])):
-        if getattr(el, "parent", None) is None:
-            continue  # already removed with an ancestor
-        if el.find("h1"):
-            continue
-        if _SIMILAR_RE.search(_ident_text(el)):
-            el.decompose()
-    # Heading-led sections with no telling class/id:
-    # <section><h2>Similar Properties</h2>…cards…</section> or a flat
-    # <h2>Similar Properties</h2> followed by sibling cards.
-    for head in list(soup.find_all(["h2", "h3", "h4"])):
+# Finance widgets (home loan / mortgage / EMI calculators) show loan
+# amounts, monthly payments and down payments next to the header.
+# Those amounts are never this listing's price (Zameen listing
+# 55038956: PKR 2.73 Lakh/mo and PKR 82.50 Lakh down payment were
+# read as price candidates and conflicted with PKR 2.75 Crore).
+_FINANCE_RE = re.compile(
+    r"\b(home\s+loan|mortgage|loan\s+(calculator|amount|instalment|"
+    r"installment|payment)|emi\s*(calculator)?|instalment\s+calculator|"
+    r"installment\s+calculator|down\s*payment|monthly\s+payment|"
+    r"financing\s+(options|calculator))\b", re.I)
+_FINANCE_IDENT_RE = re.compile(
+    r"\b(loan|mortgage|emi|instalment|installment|financing)\b", re.I)
+
+
+def _prune_heading_led(soup, pattern):
+    """Prune sections led by a heading matching ``pattern``.
+
+    Real listing pages often use a plain <div> as the section heading
+    ("Similar listings in Education Town", "Home Loan") with obfuscated
+    classes, so heading-like div/span/p elements count too -- short
+    text only, never a price/spec card. The block that contains the
+    listing's own <h1> is never pruned."""
+    for head in list(soup.find_all(["h2", "h3", "h4", "div", "span", "p"])):
         if getattr(head, "parent", None) is None:
+            continue  # already removed with an ancestor
+        if head.find("h1"):
             continue
         heading = re.sub(r"\s+", " ", head.get_text(" ", strip=True)).strip()
-        if not heading or len(heading) > 80 or not _SIMILAR_RE.search(heading):
+        if not heading or len(heading) > 80 or not pattern.search(heading):
             continue
+        if re.search(r"(?i)\b(pkr|rs\.?)\s*[\d,]|\b\d+\s*(beds?|baths?|marlas?)\b",
+                     heading):
+            continue  # a card/spec line, not a section heading
+        if head.name in ("div", "span", "p") and head.find(
+                ["div", "section", "article", "ul", "ol", "table", "img", "a"]):
+            continue  # container that merely contains the heading text
         # Climb to the section wrapper whose text starts with this
         # heading (and which holds no other section heading / the h1).
         container, node = None, head.parent
@@ -1081,7 +1217,7 @@ def _prune_unrelated_sections(soup):
             continue
         # Flat layout: drop the heading and following siblings up to
         # the next heading of the same or higher level.
-        level = int(head.name[1])
+        level = int(head.name[1]) if head.name in ("h2", "h3", "h4") else 2
         sib = head.next_sibling
         head.decompose()
         while sib is not None:
@@ -1092,6 +1228,70 @@ def _prune_unrelated_sections(soup):
             if hasattr(sib, "decompose"):
                 sib.decompose()
             sib = nxt
+
+
+def _prune_other_listing_cards(soup, main_id):
+    """Cards linking to a DIFFERENT listing id are other listings,
+    whatever heading/class the page gives them. Prune the card (the
+    anchor itself, or the smallest card ancestor holding only that
+    one other listing); never the block containing the main <h1>."""
+    if not main_id:
+        return
+    for a in list(soup.find_all("a", href=True)):
+        if getattr(a, "parent", None) is None:
+            continue
+        other_id = _listing_id_from_url(a.get("href") or "")
+        if not other_id or other_id == main_id:
+            continue
+        card, node = a, a.parent
+        while node is not None and getattr(node, "name", None) not in (
+                None, "[document]", "html", "body", "main"):
+            if node.find("h1"):
+                break
+            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+            if len(text) > 600:
+                break
+            ids = {_listing_id_from_url(x.get("href") or "")
+                   for x in node.find_all("a", href=True)}
+            ids.discard(None)
+            if ids - {other_id}:
+                break  # container of several listings, not one card
+            if node.name in ("div", "li", "article", "section"):
+                card = node
+            node = node.parent
+        if card is not None and getattr(card, "parent", None) is not None \
+                and not card.find("h1"):
+            card.decompose()
+
+
+def _prune_unrelated_sections(soup, url=""):
+    """Remove similar/related/recommended/other-listings, sponsored
+    and finance-widget sections before any field, text or photo
+    extraction. The block that contains the listing's own <h1> is
+    never pruned."""
+    for el in list(soup.find_all(["section", "div", "aside", "article", "ul", "ol"])):
+        if getattr(el, "parent", None) is None:
+            continue  # already removed with an ancestor
+        if el.find("h1"):
+            continue
+        ident = _ident_text(el)
+        if _SIMILAR_RE.search(ident) or _FINANCE_IDENT_RE.search(ident):
+            el.decompose()
+    _prune_heading_led(soup, _SIMILAR_RE)
+    _prune_heading_led(soup, _FINANCE_RE)
+    # Main listing id: the source URL, else the page's own canonical /
+    # og:url (pasted/uploaded HTML without a source link).
+    main_id = _listing_id_from_url(url or "")
+    if not main_id:
+        canonical = soup.find("link", rel=lambda v: v and "canonical" in v,
+                              href=True)
+        og_url = soup.find("meta", attrs={"property": "og:url"})
+        for cand in ((canonical or {}).get("href") if canonical else "",
+                     (og_url or {}).get("content") if og_url else ""):
+            main_id = _listing_id_from_url(cand or "")
+            if main_id:
+                break
+    _prune_other_listing_cards(soup, main_id)
     return soup
 
 
@@ -1937,7 +2137,7 @@ class BaseAdapter:
 
 
 def generic_parse(html, url, adapter="generic", method="url"):
-    soup = _prune_unrelated_sections(_soup(html))
+    soup = _prune_unrelated_sections(_soup(html), url)
     sd = structured_data(html, url)
     fields, warnings, candidates, priorities = {}, [], {}, {}
     candidate_priorities = {}
@@ -2042,7 +2242,8 @@ def generic_parse(html, url, adapter="generic", method="url"):
     for _el in _all_els:
         if _el.name in ("h2", "h3") and re.match(
                 r"(?i)\s*(description|overview|about|details|features|amenities|"
-                r"facilities|location|map|agent|contact|mortgage|calculator)\b",
+                r"facilities|location|map|agent|contact|mortgage|calculator|"
+                r"home\s+loan|loan|similar|recommended)\b",
                 _el.get_text(" ", strip=True)):
             _cutoff = _el_index[id(_el)]
             break
@@ -2060,6 +2261,8 @@ def generic_parse(html, url, adapter="generic", method="url"):
             _scope_ids = {id(e) for e in _scope_root.find_all(True)}
             _scope_ids.add(id(_scope_root))
     _HEADER_PRIO = 98
+    _main_id = _listing_id_from_url(url or "") or _listing_id_from_url(
+        sd.get("canonical_url") or sd.get("og_url") or "")
     for _el in _all_els:
         if _el.name in ("script", "style", "noscript", "svg", "nav", "footer",
                         "table", "form", "select", "input", "button", "a"):
@@ -2084,9 +2287,18 @@ def generic_parse(html, url, adapter="generic", method="url"):
                 break
             _ctx += " " + _ident_text(_anc)
             _anc = _anc.parent
-        if re.search(r"\b(mortgage|calculator|agent|seller|similar|related|"
+        if re.search(r"\b(mortgage|calculator|loan|emi|instalment|"
+                     r"installment|financing|agent|seller|similar|related|"
                      r"recommended|sponsored)\b", _ctx):
             continue
+        # A price chip inside a card linking to a different listing is
+        # that listing's price, never this one's (pruning normally
+        # removes the card; this is the backstop).
+        _anchor = _el.find_parent("a", href=True)
+        if _main_id and _anchor is not None:
+            _anchor_id = _listing_id_from_url(_anchor.get("href") or "")
+            if _anchor_id and _anchor_id != _main_id:
+                continue
         _low = _txt.lower()
         # Price: standalone amount, amount-led price block, price-class
         # element, or a labelled price inside the header container.
@@ -2100,10 +2312,23 @@ def generic_parse(html, url, adapter="generic", method="url"):
             "price" in _ident.split() and len(_txt) <= 70 and bool(
                 re.search(r"(?i)pkr|rs\.?|crore|lakh", _txt))) or (
             _in_scope and bool(re.match(r"(?i)(price|demand|rent)\s*[:\-]", _txt)))
-        if _price_like and (_in_scope or _before or _standalone_price) \
+        # Standalone amounts anywhere on the page are not the header:
+        # loan widgets and similar cards below the details carry their
+        # own standalone prices. Only the header region qualifies.
+        _parent_txt = ""
+        if _el.parent is not None and hasattr(_el.parent, "get_text"):
+            _parent_txt = re.sub(
+                r"\s+", " ", _el.parent.get_text(" ", strip=True)).lower()
+        if _price_like and (_in_scope or _before) \
                 and not re.search(r"maintenance|service charge|booking|"
-                                  r"down payment|installment|monthly payment",
-                                  _low):
+                                  r"down payment|instalment|installment|"
+                                  r"monthly payment|home loan|loan amount|"
+                                  r"mortgage|\bemi\b",
+                                  _low) \
+                and not (len(_parent_txt) <= 120 and re.search(
+                    r"down payment|monthly payment|home loan|loan amount|"
+                    r"mortgage|instalment|installment|\bemi\b",
+                    _parent_txt)):
             _pr = rule_parser.parse_price(_txt)
             if _pr and _pr.get("amount"):
                 if _pr.get("per_unit") and _pr["amount"] < 1000000 \
@@ -2515,8 +2740,25 @@ def generic_parse(html, url, adapter="generic", method="url"):
                 addr = ", ".join(str(x) for x in [street, locality, region] if x)
                 if addr:
                     put("address", addr, 0.88, addr, prio, kind)
+                # addressLocality is the locality, not always the city:
+                # Zameen gives "Education Town" there with Lahore as the
+                # region. Reading it as city made a false city conflict
+                # (Education Town vs Lahore). A known city stays city;
+                # anything else is the area name.
+                _known_cities = {c.lower() for c in rule_parser.CITIES}
+                _region_is_city = bool(region) and \
+                    str(region).strip().lower() in _known_cities and \
+                    str(region).strip().lower() != \
+                    str(locality or "").strip().lower()
                 if locality:
-                    put("city", str(locality), 0.88, str(locality), prio, kind)
+                    if _region_is_city and \
+                            str(locality).strip().lower() not in _known_cities:
+                        put("area_name", str(locality), 0.85,
+                            str(locality), prio, kind)
+                    else:
+                        put("city", str(locality), 0.88, str(locality), prio, kind)
+                if _region_is_city:
+                    put("city", str(region), 0.88, str(region), prio, kind)
                 if country:
                     put("country", str(country), 0.88, str(country), prio, kind)
             elif isinstance(v, str) and len(v) > 3:
@@ -2524,7 +2766,19 @@ def generic_parse(html, url, adapter="generic", method="url"):
         if first("streetaddress"):
             put("address", str(first("streetaddress")), 0.85, str(first("streetaddress")), prio - 3, kind)
         if first("addresslocality"):
-            put("city", str(first("addresslocality")), 0.88, str(first("addresslocality")), prio, kind)
+            _loc = str(first("addresslocality"))
+            _reg = str(first("addressregion") or "")
+            _known = {c.lower() for c in rule_parser.CITIES}
+            if _reg.strip().lower() in _known \
+                    and _reg.strip().lower() != _loc.strip().lower() \
+                    and _loc.strip().lower() not in _known:
+                put("area_name", _loc, 0.85, _loc, prio, kind)
+            else:
+                put("city", _loc, 0.88, _loc, prio, kind)
+        if first("addressregion"):
+            _reg = str(first("addressregion"))
+            if _reg.strip().lower() in {c.lower() for c in rule_parser.CITIES}:
+                put("city", _reg, 0.88, _reg, prio, kind)
         if first("city") and isinstance(first("city"), str):
             put("city", str(first("city")), 0.85, str(first("city")), prio - 3, kind)
         if first("locality") and isinstance(first("locality"), str):
@@ -3010,7 +3264,7 @@ class ZameenAdapter(BaseAdapter):
         r = generic_parse(html, url, self.name, method)
         # Same pruning as generic_parse: similar/related/recommended
         # cards are other listings, never this one's details rows.
-        soup = _prune_unrelated_sections(_soup(html))
+        soup = _prune_unrelated_sections(_soup(html), url)
         for el in soup.find_all(attrs={"aria-label": True}):
             self._spec(r, el["aria-label"].lower(), el.get_text(" ", strip=True), url)
         for row in soup.find_all(["li", "tr", "div"]):
@@ -3146,7 +3400,12 @@ def extract_from_url(url: str, progress=lambda pct, msg: None) -> dict:
     lazy photos, page JSON) merged field-wise. 2–3 minutes is acceptable
     when it buys completeness; every stage reports honest progress.
     Blocks are classified and end in the one-click capture alternative."""
-    progress(5, "Checking the link is safe…")
+    # Honest attempt state first (Waleed's PC test: the app refused
+    # before searching). Searching = checking the site and whether an
+    # allowed direct read is possible; a terms-blocked site is then
+    # refused without ever being fetched (no bypass).
+    progress(5, "Searching… checking the site and whether direct "
+                "reading is allowed…")
     normalized = normalize_url_syntax(url)
     site, _, prohibited = site_for_url(normalized)
     if prohibited:
@@ -3155,7 +3414,7 @@ def extract_from_url(url: str, progress=lambda pct, msg: None) -> dict:
     allowed, delay = _robots(normalized)
     if not allowed:
         raise _blocked("robots")
-    progress(15, "Downloading the public listing page…")
+    progress(15, "Fetching the public listing page…")
     result, final, static_error = None, normalized, None
     try:
         html, final = fetch_url(normalized)
@@ -3175,13 +3434,19 @@ def extract_from_url(url: str, progress=lambda pct, msg: None) -> dict:
                 result = merge_results(result, adapter.parse(amp_html, amp_final, method="url"))
             except Exception:
                 pass
+    except httpx.HTTPError as exc:
+        raise _fetch_error(exc) from exc
     except BlockedError as e:
         static_error = e
         if e.block_type == "rate_limit":
             progress(20, "Website asked us to slow down — waiting, then retrying once…")
             time.sleep(min(20, max(5, delay or 10)))
-            html, final = fetch_url(normalized, use_cache=False)
+            try:
+                html, final = fetch_url(normalized, use_cache=False)
+            except httpx.HTTPError as exc:
+                raise _fetch_error(exc) from exc
             adapter = adapter_for(final)
+            progress(25, f"Reading the listing details ({adapter.name} adapter)…")
             result = adapter.parse(html, final, method="url")
             static_error = None
     if static_error is not None:
@@ -3202,6 +3467,7 @@ def extract_from_url(url: str, progress=lambda pct, msg: None) -> dict:
     already_full = bool(result) and result.get("completeness", 0) >= 1.0 \
         and len(result.get("images") or []) >= 5 and desc_len >= 400
     if not already_full:
+        progress(28, "Rendering the page in a browser to load everything…")
         try:
             deep = render_deep(final, progress)
             progress(75, "Reading everything the page loaded…")
@@ -3241,10 +3507,16 @@ def extract_from_url(url: str, progress=lambda pct, msg: None) -> dict:
             if result is None:
                 if static_error:
                     raise static_error
-                raise
+                raise FetchError(
+                    "The page could not be rendered in a browser, so "
+                    "the listing could not be read. This is a reading "
+                    "problem; it does not mean the site refused us.",
+                    fix=ALTERNATIVES_FIX, code="render_failed",
+                    status="failed") from e
             result["warnings"].append(
                 f"Browser rendering failed ({type(e).__name__}); showing the "
-                "details that could be read. Partial data is marked as such.")
+                "details that could be read. Partial data is marked as such. "
+                "This was a rendering problem, not the site refusing us.")
     if result is None:
         if static_error:
             raise static_error
@@ -3270,9 +3542,10 @@ def extract_from_html(html: str, source_url: str = "", method: str = "paste_html
     block = classify_block(html, 200)
     if block:
         raise BlockedError(_BLOCK_MESSAGES.get(block, _BLOCK_MESSAGES["http_block"]),
-                           "That saved page is a bot-check page, not the listing. "
-                           "Open the listing yourself and use the one-click capture, "
-                           "or save the actual listing page and upload it again.",
+                           "That saved page shows a "
+                           + ("login check" if block == "login_wall"
+                              else "bot/CAPTCHA check")
+                           + ", not the listing itself. " + ALTERNATIVES_FIX,
                            block_type=block)
     adapter = adapter_for(source_url) if source_url else ADAPTERS[-1]
     r = adapter.parse(html, source_url, method=method)
@@ -3357,11 +3630,23 @@ def extract_from_mhtml(data: bytes) -> str:
 
 
 # ---------- screenshot reading (OCR) ----------
-def ocr_image_bytes(data: bytes) -> str:
-    """Read text from a listing screenshot. Uses the free Tesseract OCR
-    engine when it is installed on this computer (English + Urdu data when
-    present). Raises FetchError with an honest fallback when OCR is not
-    available — screenshot facts are never guessed."""
+def _ocr_with_langs(img, langs: str) -> str:
+    """One Tesseract pass in exactly ``langs`` (pytesseract or CLI)."""
+    try:
+        import pytesseract
+        return pytesseract.image_to_string(img, lang=langs, timeout=90) or ""
+    except ImportError:
+        return _tesseract_cli(img, langs)
+
+
+def ocr_image_bytes(data: bytes, langs: str = "eng") -> str:
+    """Read text from a listing screenshot. English first: Urdu OCR runs
+    only when selected (``langs``) or when the English pass finds almost
+    no real words (detected Urdu) — running eng+urd together filled
+    English listings and photo galleries with Urdu-script garbage. The
+    image is upscaled/contrast-stretched first and the result is
+    garbage-cleaned. Raises FetchError with an honest fallback when OCR
+    is not available — screenshot facts are never guessed."""
     if not data:
         raise FetchError("That screenshot file is empty.", code="bad_file", status="failed")
     if len(data) > config.MAX_IMAGE_BYTES:
@@ -3378,23 +3663,24 @@ def ocr_image_bytes(data: bytes) -> str:
             raise FetchError("That screenshot is too large to read safely.",
                              "Use a smaller screenshot, or paste the listing text instead.",
                              code="too_large")
-        img = img.convert("RGB")
+        img = screenshot_ocr.preprocess_for_ocr(img.convert("RGB"))
     except FetchError:
         raise
     except Exception:
         raise FetchError("That file is not a readable screenshot image (PNG, JPEG or WebP).",
                          "Upload a screenshot of the listing, or paste its text instead.",
                          code="bad_file")
-    text = ""
-    try:
-        import pytesseract
+    text = _ocr_with_langs(img, langs)
+    if langs == "eng" and screenshot_ocr.needs_urdu_retry(text):
+        # Detected-Urdu retry: keep it only if it truly read more words
+        # (a photo gallery stays honestly empty either way).
         try:
-            text = pytesseract.image_to_string(img, lang="eng+urd", timeout=90)
+            retry = _ocr_with_langs(img, "eng+urd")
         except Exception:
-            text = pytesseract.image_to_string(img, lang="eng", timeout=90)
-    except ImportError:
-        text = _tesseract_cli(img)
-    text = (text or "").strip()
+            retry = ""
+        if screenshot_ocr.ocr_text_score(retry) > screenshot_ocr.ocr_text_score(text):
+            text = retry
+    text = screenshot_ocr.clean_ocr_text(text)
     if len(text) < 20:
         raise FetchError("No readable listing text was found in that screenshot.",
                          "Try a clearer, larger screenshot, or paste the listing text instead.",
@@ -3402,7 +3688,7 @@ def ocr_image_bytes(data: bytes) -> str:
     return text
 
 
-def _tesseract_cli(img) -> str:
+def _tesseract_cli(img, langs: str = "eng") -> str:
     """Tesseract command-line fallback when pytesseract is not installed."""
     import io as _io
     import shutil
@@ -3417,7 +3703,7 @@ def _tesseract_cli(img) -> str:
             "OCR can be installed later to enable screenshot reading.)",
             code="ocr_unavailable", status="failed")
     buf = _io.BytesIO(); img.save(buf, "PNG")
-    for lang in ("eng+urd", "eng"):
+    for lang in (langs,):
         try:
             r = subprocess.run([exe, "stdin", "stdout", "-l", lang],
                                input=buf.getvalue(), capture_output=True, timeout=90)
@@ -3429,25 +3715,35 @@ def _tesseract_cli(img) -> str:
 
 
 def _parse_screenshot_text(text: str, source_url: str = "") -> dict:
-    """Parse ONE screenshot's OCR text into fields/lists. Never invents:
-    only values the rule parser actually found in this text appear."""
-    parsed = rule_parser.parse_text(text, "screenshot_ocr", source_url or "")
+    """Parse ONE screenshot's OCR text into fields/lists. Garbage lines
+    (photo noise, stray-script fragments, chrome, loan figures) are
+    rejected first; core fields are then reconciled by context weight so
+    a labelled spec/chip row beats a misread title digit. Never invents:
+    only values actually read in this screenshot appear."""
+    cleaned = screenshot_ocr.clean_ocr_text(text)
+    parsed = rule_parser.parse_text(cleaned, "screenshot_ocr", source_url or "")
     fields = dict(parsed["fields"])
     for f in fields.values():
         f["source"] = "screenshot_ocr"
-    title = rule_parser.title_from_paste(text)
-    if title and "title" not in fields:
-        fields["title"] = field(title, "screenshot_ocr", source_url or "", 0.6)
-    clean = rule_parser.description_from_paste(text)
-    if clean:
-        fields["description_clean"] = field(clean[:8000], "screenshot_ocr",
-                                            source_url or "", 0.65)
-    return {"fields": fields, "features": parsed["features"],
-            "amenities": parsed.get("amenities") or [],
-            "nearby": parsed.get("nearby") or [],
+    extras = screenshot_ocr.reconcile_screenshot_fields(
+        fields, cleaned, text, source_url or "")
+    if "title" not in fields:
+        title = rule_parser.title_from_paste(cleaned)
+        if title:
+            fields["title"] = field(title, "screenshot_ocr", source_url or "", 0.6)
+    features, amenities, nearby = rule_parser.split_features(
+        list(parsed["features"]) + extras)
+    return {"fields": fields,
+            "features": _union_preserving_order(
+                [features, parsed["features"]]),
+            "amenities": _union_preserving_order(
+                [amenities, parsed.get("amenities") or []]),
+            "nearby": _union_preserving_order(
+                [nearby, parsed.get("nearby") or []]),
             "extra_specs": parsed.get("extra_specs") or [],
             "warnings": list(parsed.get("warnings") or []),
-            "previous_branding": rule_parser.detect_branding(text)}
+            "cleaned_text": cleaned,
+            "previous_branding": rule_parser.detect_branding(cleaned)}
 
 
 # Description fields merge by "longest wins" (scrolling screenshots repeat
@@ -3515,8 +3811,11 @@ def extract_from_screenshots(ocr_texts: list[str],
     still contributes what it has; the import only fails when NO
     screenshot yielded any listing detail at all.
     """
-    texts = [t.strip() for t in (ocr_texts or [])
+    # Screenshots whose words are all garbage (e.g. a photo gallery) clean
+    # to nothing and contribute nothing — they must not poison the merge.
+    texts = [screenshot_ocr.clean_ocr_text(t) for t in (ocr_texts or [])
              if isinstance(t, str) and t.strip()]
+    texts = [t for t in texts if t]
     if not texts:
         raise FetchError(
             "No words could be read from those screenshots.",
@@ -3524,6 +3823,16 @@ def extract_from_screenshots(ocr_texts: list[str],
             code="ocr_empty", status="failed")
     parts = [_parse_screenshot_text(t, source_url) for t in texts]
     fields, candidates = merge_screenshot_fields([p["fields"] for p in parts])
+    # A title from an early screenshot may carry a misread/clipped area
+    # digit; the merged spec area (labelled/chip evidence) corrects it.
+    if "title" in fields and "area_value" in fields and "area_unit" in fields:
+        fixed = screenshot_ocr.fix_title_area(
+            str(fields["title"].get("value") or ""),
+            fields["area_value"].get("value"),
+            str(fields["area_unit"].get("value") or ""))
+        if fixed != fields["title"].get("value"):
+            fields["title"] = field(fixed, "screenshot_ocr", source_url or "",
+                                    0.75, original_text=fixed)
     detail_fields = {k: v for k, v in fields.items()
                      if k not in ("description_clean", "description_original")}
     if not detail_fields and len("\n".join(texts)) < 80:
@@ -3535,6 +3844,7 @@ def extract_from_screenshots(ocr_texts: list[str],
     # (never printed); only the clean description follows longest-wins.
     fields["description_original"] = field(
         "\n\n".join(texts)[:24000], "screenshot_ocr", source_url or "", 0.7)
+    # (texts above are the cleaned words actually parsed, not raw garbage)
     extra_specs, seen_specs = [], set()
     for part in parts:
         for spec in part["extra_specs"]:
@@ -3580,6 +3890,7 @@ def extract_from_screenshot(data: bytes, ocr_text: str | None = None,
     text = (ocr_text or "").strip()
     if not text:
         text = ocr_image_bytes(data)
+    text = screenshot_ocr.clean_ocr_text(text)
     part = _parse_screenshot_text(text, source_url)
     fields = part["fields"]
     if not {k for k in fields if k != "description_clean"}:

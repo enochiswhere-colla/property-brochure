@@ -3,7 +3,7 @@
 Zero tolerance: a feature is **Pass** only with proof below, **Fail**
 when proof shows it broken (then fixed or hidden), **Not tested**
 when it cannot be proven on this dev VM. Nothing here is proven on
-Waleed's Windows PC or real phone until his screenshots/judgement
+a real Windows PC or phone until screenshots/judgement from that test
 (`docs/WINDOWS-PHONE-CHECKLIST-2026-12-27.md`).
 
 Suite counts (this round, dev VM): frontend `npm test`
@@ -33,6 +33,8 @@ watermark before/after, phone screenshots, integrator/phone checks).
 | Paste HTML / saved page upload (.html/.mhtml) | Pass | `test_fixlist_a.py` per-floor parts via paste HTML + saved-page upload + mhtml embeds |
 | Multi-screenshot OCR (merge, up to 12; 13 → plain 413) | Pass (merge/limit) / **Not tested** (real OCR accuracy EN/Urdu) | `test_screenshots_multi.py`, `test_fixlist_integration.py::test_thirteen_screenshots_plain_413`; frontend screenshots tests |
 | Manual entry (validation, crore/lakh) | Pass | frontend audit-fixes tests; backend manual tests |
+| Add more details to this property (merge URL/screenshots/HTML/paste/capture/manual into one record, never erase, conflicts pickable, missing shown, photo dedupe, EN/Urdu merge report) | Pass (tests here) / **Not tested** on owner's PC | `tests/backend/test_source_merge_wiring.py` combined story on listing 55038956 (manual→screenshots→HTML→wrong-price paste conflict→pick→capture photos twice deduped→manual fill; org isolation; failed source keeps property; upload merge; URL job merge target); `frontend/src/source-merge-wiring.test.tsx` |
+| In-app visible browser "Extract this page" | **Not built** | Designed in `docs/SOURCE-MERGE-AND-EXTRACT-PAGE.md` §5; no Rust toolchain/Windows in this VM, untested shell code risks the installer. Extension capture (31/31 tests) is the shipped route, unproven on owner's Edge/Zameen yet. |
 | Per-floor bed/bath parts vs totals (5/6, no false conflict) | Pass | `test_fixlist_a.py` all HTML entry paths |
 | Real blocking conflict stops brochure/PDF until user picks | Pass | `test_fixlist_a.py::test_blocking_conflict_stops_brochure_and_pdf_until_user_picks` |
 | Check details / import summary / one-tap conflict pick | Pass | frontend capture-handshake, workstream-b, track-c tests |
@@ -84,3 +86,18 @@ watermark before/after, phone screenshots, integrator/phone checks).
    SSRF guard correctly refuses it here).
 4. Old-logo batch: hidden until a bounded fast proof exists.
 5. Real OCR accuracy on real listing screenshots (EN/Urdu).
+
+## PC-test fixes 2026-12-27 evening (Agent A)
+- Link searching-first then blocked + plain why/same-screen options: Pass here, Not tested PC.
+- Extension capture (Edge/Chrome, host-permission photo fetch): Pass here (31 tests), Not tested PC/Zameen; developer-mode load unpacked.
+- Extraction main-listing isolation 55038956 fixture: Pass here (price 27500000 only, Lahore/Education Town, honest completeness), Not tested real capture.
+- Screenshot OCR English-first/preprocess/garbage reject + CSP wasm-unsafe-eval: Pass here on the exact screenshots supplied (27500000/6/5/5Marla), Not tested PC/phone.
+- Source merging module + in-app browser design: built/designed here, not wired/built in shell, Not tested PC.
+
+## Agent B round (2026-12-27, merged 828f91e + 0bcb88f, local, not pushed)
+- Screenshot photos detect/crop/review adjust, junk rejected: Pass here (synthetic + Waleed gallery 9/9, listing hero+thumbs; test_agent_b_photos 16) / Not tested PC/phone, other layouts.
+- Arranging dedupe-sharpest, room labels EN/Urdu, cover score, auto/manual order, drag, relabel: Pass here / Not tested PC; classifier keyword-only, uncaptioned=other.
+- Watermark versioned before/after, undo both ways, manual brush rights-gated, cancel/race fixes, poll timeout: Pass here (backend 12, frontend 6) / bundled-AI quality+seconds Not tested.
+- Brochure export=preview render hash, stale 409, long-text pagination all 15 templates A4/digital/Urdu no clip: Pass here (4) / owner look judgement Not tested; extreme content more pages.
+- Speed background jobs/progress/cancel/queue, threadpool offload, no fake bars, button guards, properties list/delete: Pass here (backend 16, frontend 14) / Not tested PC; screenshot-photo detect offloaded not cancellable job; settings gaps remain (presets/audit/revisions/restore-from-list).
+- Integrated targeted: backend 53/53, frontend 46/46, npm build pass. Full suites not rerun this round. Nothing proven on Waleed PC/phone.

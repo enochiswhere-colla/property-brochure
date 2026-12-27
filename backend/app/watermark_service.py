@@ -17,8 +17,12 @@ content_hash within the organization.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import shutil
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -504,21 +508,44 @@ def _load_bgr(path: Path):
     return data
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> Path:
+    """Write via a unique temp file + os.replace: a concurrent reader
+    (brochure render, before/after preview) sees the old file or the
+    new file whole, never a half-written one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
 def _save_cleaned(cleaned_bgr, src_path: Path) -> tuple[Path, Path]:
-    """Write cleaned copy + thumb alongside the original. Returns paths."""
+    """Write cleaned copy + thumb alongside the original. Returns paths.
+    Atomic (temp + replace) so before/after readers never race a
+    half-written cleaned file."""
+    import io as _io
     from PIL import Image
     import cv2
     stem = src_path.stem
     cleaned_path = src_path.with_name(f"{stem}-cleaned.jpg")
     thumb_path = src_path.with_name(f"{stem}-cleaned-thumb.jpg")
-    ok = cv2.imwrite(str(cleaned_path), cleaned_bgr,
-                     [cv2.IMWRITE_JPEG_QUALITY, 90])
+    ok, buf = cv2.imencode(".jpg", cleaned_bgr,
+                           [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         raise ValueError("Could not write the cleaned image.")
+    _atomic_write_bytes(cleaned_path, buf.tobytes())
     rgb = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
     thumb = Image.fromarray(rgb)
     thumb.thumbnail((480, 480))
-    thumb.save(thumb_path, "JPEG", quality=80)
+    tbuf = _io.BytesIO()
+    thumb.save(tbuf, "JPEG", quality=80)
+    _atomic_write_bytes(thumb_path, tbuf.getvalue())
     return cleaned_path, thumb_path
 
 
@@ -565,7 +592,10 @@ def invalidate_rendered(db, property_id: str | None = None,
     n = 0
     for b in db.scalars(q).all():
         if b.rendered:
-            b.rendered = {}
+            # Keep render hashes so download can warn if content changed
+            # since the preview; drop only the rendered files.
+            hashes = (b.rendered or {}).get("_hashes")
+            b.rendered = {"_hashes": hashes} if isinstance(hashes, dict) and hashes else {}
             n += 1
     return n
 
@@ -1219,19 +1249,42 @@ def checker_counts(images) -> dict:
 # --------------------------------------------------------------------------
 # Job enqueue / execution
 # --------------------------------------------------------------------------
+_SETTLED_CLEAN = ("none", "cleaned", "flagged", "kept_original", "failed")
+
+
+def _active_clean_jobs(db, image):
+    return [j for j in db.scalars(select(models.Job).where(
+        models.Job.org_id == image.org_id, models.Job.kind == "clean",
+        models.Job.status.in_(("queued", "running")))).all()
+        if (j.payload or {}).get("image_id") == image.id]
+
+
 def enqueue_clean(db, user, image, prefer: str | None = None,
                   force: bool = False) -> models.Job | None:
-    """Queue a background clean job for one image. Returns the Job, or None
-    when an identical job is already queued/running."""
-    for existing in db.scalars(select(models.Job).where(
-            models.Job.org_id == image.org_id, models.Job.kind == "clean",
-            models.Job.status.in_(("queued", "running")))).all():
-        if (existing.payload or {}).get("image_id") == image.id:
-            return None
+    """Queue a background clean job for one image.
+
+    Duplicate enqueue returns the already queued/running job (so the
+    caller always gets a real job_id to poll/cancel, never a stale
+    None). A non-forced (automatic) enqueue never overrides a settled
+    user choice (cleaned / kept_original). The pre-job status is kept
+    in the payload so cancel can restore it instead of leaving the
+    photo stuck in pending/cleaning."""
+    for existing in _active_clean_jobs(db, image):
+        if existing.cancel_requested and existing.status == "running":
+            continue  # dying job: queue a fresh one behind it
+        if image.clean_status not in ("pending", "cleaning"):
+            image.clean_status = "pending"
+            image.clean_updated_at = now()
+            db.commit()
+        return existing
+    if not force and image.clean_status in ("cleaned", "kept_original"):
+        return None
+    prev = image.clean_status if image.clean_status in _SETTLED_CLEAN \
+        else "none"
     job = models.Job(org_id=image.org_id, user_id=getattr(user, "id", None),
                      kind="clean", message="Queued for watermark check",
                      payload={"image_id": image.id, "prefer": prefer or "auto",
-                              "force": bool(force)})
+                              "force": bool(force), "prev_status": prev})
     image.clean_status = "pending"
     image.clean_progress = 0.0
     image.clean_error = ""
@@ -1240,6 +1293,208 @@ def enqueue_clean(db, user, image, prefer: str | None = None,
     db.add(job)
     db.commit()
     return job
+
+
+def _restored_status(image, prev: str | None) -> str:
+    """Status to show after a cancelled clean: the pre-job choice when
+    it is still valid, else a settled fallback (never pending)."""
+    if prev == "cleaned" and getattr(image, "cleaned_path", None) \
+            and cleaned_copy_usable(image) and rights_allow_clean(image):
+        return "cleaned"
+    if prev in ("kept_original", "flagged", "failed", "none"):
+        return prev
+    if getattr(image, "cleaned_path", None):
+        return "flagged"
+    return "none"
+
+
+def reset_after_cancel(db, job) -> bool:
+    """A cancelled clean job must not leave its photo in
+    pending/cleaning (the UI would poll forever). Restores the
+    pre-job status unless a newer clean job is already queued for
+    the same photo. Caller commits (this commits too, for the
+    runner's InterruptedError path)."""
+    image_id = (job.payload or {}).get("image_id")
+    if not image_id:
+        return False
+    image = db.get(models.PropertyImage, image_id)
+    if image is None or image.org_id != job.org_id:
+        return False
+    others = [j for j in _active_clean_jobs(db, image)
+              if j.id != job.id and not j.cancel_requested]
+    if others:
+        if image.clean_status not in ("pending", "cleaning"):
+            image.clean_status = "pending"
+            image.clean_updated_at = now()
+            db.commit()
+        return False
+    if image.clean_status in ("pending", "cleaning"):
+        image.clean_status = _restored_status(
+            image, (job.payload or {}).get("prev_status"))
+        image.clean_progress = 1.0 if image.clean_status != "none" else 0.0
+        image.clean_updated_at = now()
+        invalidate_rendered(db, property_id=image.property_id)
+        db.commit()
+        return True
+    return False
+
+
+def cancel_clean_for_image(db, image) -> models.Job | None:
+    """Cancel queued/running clean jobs for one image and reset its
+    status immediately (queued) or flag it for the runner (running;
+    status reset now too so polling settles, the job's own commit
+    guard re-checks cancel before writing any result)."""
+    jobs = _active_clean_jobs(db, image)
+    job = jobs[-1] if jobs else None
+    for j in jobs:
+        j.cancel_requested = True
+        if j.status == "queued":
+            j.status = "cancelled"
+            j.message = "Cancelled"
+    db.commit()
+    if job is not None:
+        reset_after_cancel(db, job)
+    elif image.clean_status in ("pending", "cleaning"):
+        # Stale pending with no job behind it: settle it honestly.
+        image.clean_status = _restored_status(image, None)
+        image.clean_progress = 0.0
+        image.clean_updated_at = now()
+        db.commit()
+    return job
+
+
+def _fresh_state(db, image_id, job_id=None) -> dict:
+    """Committed DB state for image (+job), read on a side session so
+    mid-job rights revocation / user choice / cancel made by another
+    request is seen before this job commits its result."""
+    from sqlalchemy.orm import Session as _Session
+    out = {}
+    try:
+        with _Session(bind=db.get_bind()) as side:
+            im = side.get(models.PropertyImage, image_id)
+            if im is not None:
+                out["rights_allow"] = rights_allow_clean(im)
+                out["clean_status"] = im.clean_status or "none"
+                out["clean_updated_at"] = im.clean_updated_at
+            if job_id:
+                j = side.get(models.Job, job_id)
+                out["cancel_requested"] = bool(j and j.cancel_requested)
+    except Exception:
+        pass
+    return out
+
+
+def _user_choice_since(fresh: dict, marker) -> str | None:
+    """A keep-original / use-cleaned choice made after this job
+    started wins over the job's own verdict."""
+    status = fresh.get("clean_status")
+    updated = fresh.get("clean_updated_at")
+    if status in ("kept_original", "cleaned") and updated is not None \
+            and marker is not None:
+        u = updated if updated.tzinfo else updated.replace(
+            tzinfo=timezone.utc)
+        m = marker if marker.tzinfo else marker.replace(
+            tzinfo=timezone.utc)
+        if u > m:
+            return status
+    return None
+
+
+def manual_brush_clean(db, image, strokes, prefer: str = "auto") -> dict:
+    """Clean exactly the area the user painted (normalized strokes:
+    [{points: [[x, y], ...], radius}], coords 0..1 of the working
+    photo). Rights are re-checked by the caller AND here before
+    commit. The original/working files are never overwritten; the
+    result is a flagged candidate for human accept (never claimed
+    verified-clean). Raises ValueError with a stable code prefix."""
+    if not rights_allow_clean(image):
+        raise ValueError("rights_needed")
+    if not strokes or not isinstance(strokes, list) or len(strokes) > 200:
+        raise ValueError("bad_strokes")
+    src_path = _abs(image.file_path, image.org_id)
+    if not src_path.exists():
+        raise ValueError("file_missing")
+    bgr = _load_bgr(src_path)
+    h, w = bgr.shape[:2]
+    import cv2
+    import numpy as np
+    mask = np.zeros((h, w), dtype=np.uint8)
+    total_points = 0
+    for stroke in strokes:
+        pts = (stroke or {}).get("points") or []
+        radius = float((stroke or {}).get("radius") or 0.04)
+        if not pts or len(pts) > 2000 or not (0.003 <= radius <= 0.25):
+            raise ValueError("bad_strokes")
+        total_points += len(pts)
+        if total_points > 20000:
+            raise ValueError("bad_strokes")
+        px = []
+        for p in pts:
+            if not isinstance(p, (list, tuple)) or len(p) != 2:
+                raise ValueError("bad_strokes")
+            x, y = float(p[0]), float(p[1])
+            if not (-0.05 <= x <= 1.05 and -0.05 <= y <= 1.05):
+                raise ValueError("bad_strokes")
+            px.append((int(min(max(x, 0.0), 1.0) * (w - 1)),
+                       int(min(max(y, 0.0), 1.0) * (h - 1))))
+        r = max(1, int(radius * w))
+        for a, b in zip(px, px[1:]):
+            cv2.line(mask, a, b, 255, thickness=2 * r, lineType=cv2.LINE_AA)
+        for a in px[:: max(1, len(px) // 50)]:
+            cv2.circle(mask, a, r, 255, thickness=-1)
+    coverage = float((mask > 0).mean())
+    if coverage <= 0:
+        raise ValueError("bad_strokes")
+    if coverage > 0.60:
+        raise ValueError("brush_too_large")
+    from .watermark import core as wm_core
+    method = "telea"
+    cleaned = None
+    if prefer in ("auto", "ai"):
+        try:
+            from .watermark import ai as wm_ai
+            if wm_ai.ai_status().get("model_ready"):
+                cleaned = wm_core.remove_watermark(
+                    bgr, mask, method="ai-best", dilate=2)
+                method = "ai"
+        except Exception:
+            cleaned = None
+    if cleaned is None:
+        cleaned = wm_core.remove_watermark(bgr, mask, method="telea",
+                                           dilate=2)
+        method = "manual"
+    else:
+        method = "manual_ai"
+    cleaned_path, thumb_path = _save_cleaned(cleaned, src_path)
+    # Re-check rights before commit: a revoke during inpainting must
+    # not produce an accepted/usable clean.
+    fresh = _fresh_state(db, image.id)
+    image.cleaned_path = _rel(cleaned_path)
+    image.cleaned_thumb_path = _rel(thumb_path)
+    image.clean_method = method
+    image.clean_coverage = round(coverage, 4)
+    image.clean_regions = [{"type": "manual_brush",
+                            "coverage": round(coverage, 4)}]
+    image.clean_cached = False
+    ev = dict(image.wm_evidence or {})
+    ev["clean_gate"] = {"verified_clean": None, "damage_gate_pass": None,
+                        "damaged": False, "usable": True,
+                        "needs_review": True, "manual": True,
+                        "method": method}
+    image.wm_evidence = ev
+    if fresh.get("rights_allow") is False:
+        image.clean_status = "flagged"
+        image.clean_error_code = "rights_needed"
+        image.clean_error = RIGHTS_NOTICE
+    else:
+        image.clean_status = "flagged"
+        image.clean_error_code = "manual_review"
+        image.clean_error = MANUAL_REVIEW_MSG
+    image.clean_progress = 1.0
+    image.clean_updated_at = now()
+    invalidate_rendered(db, property_id=image.property_id)
+    db.commit()
+    return {"coverage": coverage, "method": method}
 
 
 def _find_cache(db, image, logo_hash: str = ""):
@@ -1325,10 +1580,52 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
         return
     prefer = (job.payload or {}).get("prefer") or "auto"
     started = time.perf_counter()
+    marker = now()  # user choices after this instant win over the job
+
+    def fresh():
+        return _fresh_state(db, image.id, job.id)
+
+    def cancelled_finish() -> bool:
+        """True when cancel was requested: settle photo + job, no
+        result is committed."""
+        if not fresh().get("cancel_requested"):
+            return False
+        db.rollback()
+        db.refresh(job)
+        job.status = "cancelled"
+        job.message = "Cancelled"
+        db.commit()
+        reset_after_cancel(db, job)
+        report(1.0, "Cancelled")
+        return True
+
+    def choice_override():
+        choice = _user_choice_since(fresh(), marker)
+        if choice:
+            image.clean_status = choice
+            image.clean_error = ""
+            image.clean_error_code = ""
+            image.clean_progress = 1.0
+        return choice
+
     try:
+        if cancelled_finish():
+            return
+        # A choice made after enqueue but before this job ran wins
+        # for automatic jobs (manual Clean is force=True).
+        pre_choice = _user_choice_since(fresh(), job.created_at)
+        if pre_choice and not (job.payload or {}).get("force"):
+            image.clean_status = pre_choice
+            image.clean_progress = 1.0
+            image.clean_updated_at = now()
+            job.status = "done"; job.progress = 100
+            job.message = "Kept your earlier choice."
+            job.result = {"image_id": image.id, "status": pre_choice}
+            db.commit()
+            return
         image.clean_status = "cleaning"
         image.clean_progress = 0.1
-        image.clean_updated_at = now()
+        image.clean_updated_at = marker
         db.commit()
         report(0.1, "Checking photo for logos/watermarks…")
 
@@ -1351,6 +1648,14 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
         # Track E classification: platform vs own branding vs uncertain.
         # Own branding is kept as-is and never sent to the cleaner.
         classification = classify_and_store(db, image, bgr)
+        if cancelled_finish():
+            return
+        # Rights may have been confirmed/revoked during classify:
+        # the gate uses the freshest committed state from here on,
+        # and is re-checked again before the final commit.
+        _f = fresh()
+        if "rights_allow" in _f:
+            allow = bool(_f["rights_allow"])
         # A taught old-logo template must be searched in every
         # photo even when generic classification says clean/review:
         # the exact logo can be present where the generic detector
@@ -1373,6 +1678,7 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
             image.clean_error_code = "own_branding" if own else "none_found"
             image.clean_progress = 1.0
             image.clean_updated_at = now()
+            choice_override()
             try:
                 refresh_enhanced(db, image)
             except Exception:
@@ -1425,6 +1731,7 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
             image.clean_error_code = "manual_review"
             image.clean_progress = 1.0
             image.clean_updated_at = now()
+            choice_override()
             replacement = None
             try:
                 replacement = search_replacement(db, image, bgr)
@@ -1456,10 +1763,22 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
             report(1.0, job.message)
             return
 
+        if allow and fresh().get("rights_allow") is False:
+            allow = False  # revoked mid-job: detection only from here
         if allow:
             cached = _find_cache(db, image, logo_hash)
             if cached is not None:
+                if cancelled_finish():
+                    return
                 _apply_cache(db, image, cached, threshold)
+                # Re-check before this result stands: a mid-job
+                # revoke un-accepts it; a user choice wins.
+                if fresh().get("rights_allow") is False \
+                        and image.clean_status == "cleaned":
+                    image.clean_status = "flagged"
+                    image.clean_error_code = "rights_needed"
+                    image.clean_error = RIGHTS_NOTICE
+                choice_override()
                 try:
                     refresh_enhanced(db, image)
                 except Exception:
@@ -1484,9 +1803,12 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
         image.clean_progress = 0.4
         db.commit()
 
+        allow_at_detect = allow
         result = _call_detect_and_clean(
             bgr, prefer, allow, logo_template,
             classification.get("_detection"))
+        if cancelled_finish():
+            return
         image.clean_confidence = round(float(result["confidence"]), 3)
         image.clean_coverage = round(float(result["coverage"]), 4)
         image.clean_regions = result["regions"]
@@ -1572,6 +1894,37 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
                     "original photo is used until you accept the cleaned copy.")
                 message = "Cleaned copy ready for review (low confidence)."
 
+        # Final re-check before commit (race fix): rights revoked
+        # mid-job un-accepts any cleaned result; rights granted
+        # mid-job re-queues a real clean; a user keep/use choice
+        # made mid-job wins. The cleaned candidate file is kept
+        # either way so undo (Use cleaned) stays possible once
+        # rights allow.
+        _fresh = fresh()
+        _choice = _user_choice_since(_fresh, marker)
+        _rights_now = _fresh.get("rights_allow", allow_at_detect)
+        requeue_for_rights = bool(
+            result["detected"] and not allow_at_detect and _rights_now
+            and not _choice)
+        if _choice:
+            image.clean_status = _choice
+            if not (_choice == "cleaned" and _rights_now is False):
+                image.clean_error = ""
+                image.clean_error_code = ""
+            message = ("Kept your original photo." if _choice == "kept_original"
+                       else "Using the cleaned photo you chose.")
+            if _choice == "cleaned" and _rights_now is False:
+                image.clean_status = "flagged"
+                image.clean_error_code = "rights_needed"
+                image.clean_error = RIGHTS_NOTICE
+                message = RIGHTS_NOTICE
+        elif allow_at_detect and _rights_now is False \
+                and result["detected"]:
+            image.clean_status = "flagged"
+            image.clean_error_code = "rights_needed"
+            image.clean_error = RIGHTS_NOTICE
+            message = RIGHTS_NOTICE
+
         # Track E: offer a clean-original replacement when this photo
         # is watermarked/review and cleaning did not already resolve it.
         replacement = None
@@ -1612,9 +1965,26 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
         job.status = "done"; job.progress = 100; job.message = message
         db.commit()
         report(1.0, message)
+        if requeue_for_rights:
+            _user = db.get(models.User, job.user_id) if job.user_id else None
+            enqueue_clean(db, _user, image, prefer=prefer, force=True)
     except InterruptedError:
+        # Cancel via progress callback: settle the photo too, or it
+        # stays "cleaning" and the UI polls forever.
+        try:
+            db.rollback()
+            reset_after_cancel(db, job)
+        except Exception:
+            pass
         raise
     except Exception as e:  # engine missing, unreadable file, disk error…
+        if _fresh_state(db, image.id, job.id).get("cancel_requested"):
+            db.rollback()
+            db.refresh(job)
+            job.status = "cancelled"; job.message = "Cancelled"
+            db.commit()
+            reset_after_cancel(db, job)
+            return
         code, plain, fix = plain_clean_error(e)
         image.clean_status = "failed"
         image.clean_progress = 0.0
@@ -1801,3 +2171,282 @@ def run_ai_setup_job(db, job, progress=None):
                    "Fast cleaning keeps working without the AI model.")
         job.message = "AI setup failed"
         db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Brush clean (Agent B): user paints over a mark on their OWN photo.
+#
+# Rights rule, enforced here in the service API itself (not left to the
+# caller): every brush clean requires an explicit rights confirmation
+# naming its basis (own / partner / permission / licensed), or a photo
+# whose rights were already confirmed and recorded. Without it the
+# call is rejected and nothing is written. This is for the user's own
+# / permitted photos only (e.g. their old company logo); it never
+# claims a mark belongs to another agency or that removing it is
+# permitted -- the confirmation is the user's statement, recorded by
+# the caller with audit.
+#
+# Race-free before/after + undo: each edit is a NEW versioned file
+# (<stem>-brush-v<n>.jpg, original never overwritten), state lives in
+# <stem>-brush.json written atomically, mutations hold a per-image
+# lock, and callers may pass expected_version (optimistic check):
+# a stale editor gets VersionConflictError instead of silently
+# overwriting a newer edit. Undo/redo move a pointer over the version
+# history and bump the version, so no ABA reuse.
+# ---------------------------------------------------------------------------
+
+BRUSH_RIGHTS_MSG = (
+    "Confirm this is your own photo, or that you have permission to "
+    "use it, before painting over a mark. Nothing was changed.")
+BRUSH_RIGHTS_MSG_UR = (
+    "نشان پر پینٹ کرنے سے پہلے تصدیق کریں کہ یہ آپ کی اپنی تصویر ہے "
+    "یا آپ کو اس کے استعمال کی اجازت ہے۔ کچھ تبدیل نہیں ہوا۔")
+
+
+class RightsConfirmationRequired(PermissionError):
+    """Brush clean attempted without explicit own/permission rights."""
+    code = "rights_needed"
+
+
+class VersionConflictError(RuntimeError):
+    """expected_version did not match: someone else edited first."""
+    code = "version_conflict"
+
+    def __init__(self, current_version: int):
+        super().__init__(
+            "This photo was edited just now (version "
+            f"{current_version}). Reload it and paint again.")
+        self.current_version = current_version
+
+
+def require_rights_confirmation(image=None, rights_confirmation=None) -> str:
+    """Validate an explicit rights confirmation; return its basis.
+
+    Accepted: "own"|"partner"|"permission"|"licensed" (aliases ok),
+    {"confirmed": True, "rights_status"/"basis": <allowed>}, or True
+    when the image already carries allowed rights / a recorded
+    confirmation. Anything else -- None, False, "unknown", a bare True
+    on an unconfirmed photo -- raises RightsConfirmationRequired."""
+    basis = None
+    if isinstance(rights_confirmation, dict):
+        if rights_confirmation.get("confirmed") is True:
+            basis = normalize_rights(
+                rights_confirmation.get("rights_status")
+                or rights_confirmation.get("basis"))
+    elif isinstance(rights_confirmation, str):
+        basis = normalize_rights(rights_confirmation)
+    elif rights_confirmation is True and image is not None \
+            and rights_allow_clean(image):
+        basis = normalize_rights(getattr(image, "rights_status", ""))
+        if basis not in ALLOWED_RIGHTS:
+            basis = "permission"  # recorded confirmation, basis unstated
+    if basis in ALLOWED_RIGHTS:
+        return basis
+    raise RightsConfirmationRequired(BRUSH_RIGHTS_MSG)
+
+
+_brush_locks: dict[str, threading.Lock] = {}
+_brush_locks_guard = threading.Lock()
+
+
+def _brush_lock(state_path: Path) -> threading.Lock:
+    key = str(state_path.resolve())
+    with _brush_locks_guard:
+        return _brush_locks.setdefault(key, threading.Lock())
+
+
+def _brush_paths(src_path: Path):
+    stem = src_path.stem
+    return (src_path.with_name(f"{stem}-brush.json"), stem)
+
+
+def _brush_load_state(state_path: Path, src_path: Path) -> dict:
+    try:
+        state = json.loads(state_path.read_text())
+        if isinstance(state, dict) and state.get("entries"):
+            return state
+    except Exception:
+        pass
+    return {"version": 0, "current": 0, "entries": [
+        {"seq": 0, "kind": "original", "path": src_path.name,
+         "thumb_path": None, "method": "", "coverage": 0.0,
+         "created_at": None}]}
+
+
+def _brush_save_state(state_path: Path, state: dict) -> None:
+    _atomic_write_bytes(state_path,
+                        json.dumps(state, indent=1).encode())
+
+
+def _brush_public(state: dict, src_path: Path) -> dict:
+    entry = state["entries"][state["current"]]
+    return {
+        "version": state["version"],
+        "current_seq": entry["seq"],
+        "kind": entry["kind"],
+        "path": str(src_path.parent / entry["path"]),
+        "thumb_path": (str(src_path.parent / entry["thumb_path"])
+                       if entry.get("thumb_path") else None),
+        "method": entry.get("method", ""),
+        "coverage": entry.get("coverage", 0.0),
+        "can_undo": state["current"] > 0,
+        "can_redo": state["current"] < len(state["entries"]) - 1,
+        "history": [dict(e) for e in state["entries"]],
+    }
+
+
+def brush_state(src_path) -> dict:
+    """Current brush version/before-after state for a photo file."""
+    src_path = Path(src_path)
+    state_path, _ = _brush_paths(src_path)
+    with _brush_lock(state_path):
+        return _brush_public(_brush_load_state(state_path, src_path),
+                             src_path)
+
+
+def _check_version(state: dict, expected_version) -> None:
+    if expected_version is not None \
+            and int(expected_version) != int(state["version"]):
+        raise VersionConflictError(int(state["version"]))
+
+
+def brush_clean_photo(src_path, mask=None, strokes=None, *,
+                      rights_confirmation=None, image=None,
+                      expected_version=None) -> dict:
+    """Paint-over inpaint one photo file, versioned + undoable.
+
+    ``mask``: PNG bytes / path / PIL image at photo size, or pass
+    ``strokes`` ([{points:[[x,y]...], radius}]). Rights confirmation
+    is mandatory (see require_rights_confirmation). Returns the new
+    state plus before_path/after_path for a before/after preview.
+    The original file is never overwritten."""
+    basis = require_rights_confirmation(image, rights_confirmation)
+    src_path = Path(src_path)
+    if not src_path.exists():
+        raise ValueError("This photo file is missing on the server.")
+    state_path, stem = _brush_paths(src_path)
+    with _brush_lock(state_path):
+        state = _brush_load_state(state_path, src_path)
+        _check_version(state, expected_version)
+        before = state["entries"][state["current"]]
+        before_path = src_path.parent / before["path"]
+        from PIL import Image
+        import io as _io
+        from .watermark.brush import coerce_mask, inpaint_brush
+        with Image.open(before_path) as im:
+            photo = im.convert("RGB")
+        mask_img = coerce_mask(mask, photo.size, strokes=strokes)
+        cleaned, method = inpaint_brush(photo, mask_img)
+        seq = max(e["seq"] for e in state["entries"]) + 1
+        out_name = f"{stem}-brush-v{seq}.jpg"
+        thumb_name = f"{stem}-brush-v{seq}-thumb.jpg"
+        buf = _io.BytesIO()
+        cleaned.save(buf, "JPEG", quality=90)
+        _atomic_write_bytes(src_path.parent / out_name, buf.getvalue())
+        thumb = cleaned.copy()
+        thumb.thumbnail((480, 480))
+        tbuf = _io.BytesIO()
+        thumb.save(tbuf, "JPEG", quality=80)
+        _atomic_write_bytes(src_path.parent / thumb_name, tbuf.getvalue())
+        # A new edit truncates any redo tail.
+        state["entries"] = state["entries"][:state["current"] + 1]
+        state["entries"].append({
+            "seq": seq, "kind": "brush", "path": out_name,
+            "thumb_path": thumb_name, "method": method,
+            "coverage": round(float(mask_img.info.get("coverage", 0)), 4),
+            "rights_basis": basis,
+            "created_at": now().isoformat()})
+        state["current"] = len(state["entries"]) - 1
+        state["version"] = int(state["version"]) + 1
+        _brush_save_state(state_path, state)
+        result = _brush_public(state, src_path)
+        result.update({"before_path": str(before_path),
+                       "after_path": result["path"],
+                       "rights_basis": basis})
+        return result
+
+
+def _brush_move(src_path, step: int, expected_version) -> dict:
+    src_path = Path(src_path)
+    state_path, _ = _brush_paths(src_path)
+    with _brush_lock(state_path):
+        state = _brush_load_state(state_path, src_path)
+        _check_version(state, expected_version)
+        target = state["current"] + step
+        if target < 0:
+            raise ValueError("Nothing to undo — this is the original photo.")
+        if target >= len(state["entries"]):
+            raise ValueError("Nothing to redo.")
+        before = state["entries"][state["current"]]
+        state["current"] = target
+        state["version"] = int(state["version"]) + 1
+        _brush_save_state(state_path, state)
+        result = _brush_public(state, src_path)
+        result.update({
+            "before_path": str(src_path.parent / before["path"]),
+            "after_path": result["path"]})
+        return result
+
+
+def undo_brush_clean(src_path, expected_version=None) -> dict:
+    """Step back one brush version (toward the original). Restoring
+    needs no rights confirmation: it only ever shows less-cleaned
+    pixels. Version still bumps, so stale editors conflict."""
+    return _brush_move(src_path, -1, expected_version)
+
+
+def redo_brush_clean(src_path, *, rights_confirmation=None, image=None,
+                     expected_version=None) -> dict:
+    """Step forward to a cleaned version again: rights-gated like the
+    clean itself."""
+    require_rights_confirmation(image, rights_confirmation)
+    return _brush_move(src_path, +1, expected_version)
+
+
+def _sync_image_record(db, image, state: dict) -> None:
+    """Point a PropertyImage row at the current brush version (or back
+    to no cleaned copy at the original). Caller commits/audits."""
+    if state["kind"] == "brush":
+        image.cleaned_path = _rel(Path(state["path"]))
+        image.cleaned_thumb_path = _rel(Path(state["thumb_path"])) \
+            if state.get("thumb_path") else None
+        image.clean_status = "cleaned"
+        image.clean_method = "brush"
+        image.clean_coverage = float(state.get("coverage") or 0.0)
+        image.clean_error = ""
+        image.clean_error_code = ""
+    else:
+        image.cleaned_path = None
+        image.cleaned_thumb_path = None
+        image.clean_status = "kept_original"
+        image.clean_method = ""
+        image.clean_coverage = 0.0
+    ev = dict(getattr(image, "wm_evidence", None) or {})
+    ev["brush"] = {"version": state["version"],
+                   "seq": state["current_seq"],
+                   "can_undo": state["can_undo"],
+                   "can_redo": state["can_redo"]}
+    image.wm_evidence = ev
+    image.clean_updated_at = now()
+    invalidate_rendered(db, property_id=image.property_id)
+
+
+def brush_clean_image(db, image, mask=None, strokes=None, *,
+                      rights_confirmation=None,
+                      expected_version=None) -> dict:
+    """DB-row adapter for the coordinator's endpoint. Does not commit:
+    caller records the rights confirmation + audit, then commits."""
+    src = _abs(image.file_path, image.org_id)
+    result = brush_clean_photo(
+        src, mask=mask, strokes=strokes, image=image,
+        rights_confirmation=rights_confirmation,
+        expected_version=expected_version)
+    _sync_image_record(db, image, result)
+    return result
+
+
+def undo_brush_image(db, image, expected_version=None) -> dict:
+    src = _abs(image.file_path, image.org_id)
+    result = undo_brush_clean(src, expected_version=expected_version)
+    _sync_image_record(db, image, result)
+    return result

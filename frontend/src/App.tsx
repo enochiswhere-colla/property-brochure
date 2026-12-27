@@ -8,6 +8,7 @@ import {AuthPage} from './pages/Auth';import {needsSetup} from './lib/setup';imp
 const Dashboard=lazy(()=>import('./pages/Pages').then(m=>({default:m.Dashboard})));
 const TemplatesPage=lazy(()=>import('./pages/Pages').then(m=>({default:m.TemplatesPage})));
 const BrochuresPage=lazy(()=>import('./pages/Pages').then(m=>({default:m.BrochuresPage})));
+const PropertiesPage=lazy(()=>import('./pages/Pages').then(m=>({default:m.PropertiesPage})));
 const ProfilePage=lazy(()=>import('./pages/Pages').then(m=>({default:m.ProfilePage})));
 const SettingsPage=lazy(()=>import('./pages/Pages').then(m=>({default:m.SettingsPage})));
 const CreatePage=lazy(()=>import('./pages/Create').then(m=>({default:m.CreatePage})));
@@ -86,6 +87,7 @@ export default function App(){const{t}=useTranslation();const[splash,setSplash]=
   <Route path="/" element={guard(<Dashboard/>)}/>
   <Route path="/create" element={guard(<CreatePage/>)}/>
   <Route path="/brochures" element={guard(<BrochuresPage/>)}/>
+  <Route path="/properties" element={guard(<PropertiesPage/>)}/>
   <Route path="/profile" element={guard(<ProfilePage/>)}/>
   <Route path="/templates" element={guard(<TemplatesPage/>)}/>
   <Route path="/settings" element={guard(<SettingsPage/>)}/>

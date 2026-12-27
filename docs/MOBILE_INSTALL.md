@@ -8,7 +8,7 @@ below so there are no surprises.
 
 ## Option A — Install the Android app (APK) — recommended to check it
 
-File: `PropertyBrochure-android.apk` from a release, or
+File: `Brochures-android.apk` from a release, or
 `mobile/brochure-generator.apk` if included in a source package
 (about 1.3 MB, Android 7 or newer,
 only permission: Internet, to reach your computer).

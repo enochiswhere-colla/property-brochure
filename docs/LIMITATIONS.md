@@ -3,8 +3,8 @@
 ## Limitations (installable app stage, current)
 
 - **Installers are unsigned and CI-built, not in the source zip.**
-  `PropertyBrochure-windows-setup.exe`, the two macOS `.dmg` files, the
-  Linux AppImage/.deb and `PropertyBrochure-android.apk` are built by
+  `Brochures-windows-setup.exe`, the two macOS `.dmg` files, the
+  Linux AppImage/.deb and `Brochures-android.apk` are built by
   GitHub Actions (`.github/workflows/build-installers.yml`) on a manual
   run or `v*` tag. Windows SmartScreen and macOS Gatekeeper warn on
   first launch because no paid signing certificate / Apple notarization

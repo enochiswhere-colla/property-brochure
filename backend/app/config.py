@@ -68,7 +68,7 @@ _default_dist = BACKEND_DIR.parent / "frontend" / "dist"
 FRONTEND_DIST = os.environ.get(
     "BROCHURE_FRONTEND_DIST",
     str(_default_dist) if (_default_dist / "index.html").exists() else "")
-USER_AGENT = "Mozilla/5.0 (compatible; PropertyBrochure/3.1; +self-hosted)"
+USER_AGENT = "Mozilla/5.0 (compatible; Brochures/3.4.0; +self-hosted)"
 ACCESS_TTL_MIN = int(os.environ.get("BROCHURE_ACCESS_TTL_MIN", "30"))
 REFRESH_TTL_DAYS = int(os.environ.get("BROCHURE_REFRESH_TTL_DAYS", "14"))
 MAX_IMAGE_BYTES = int(os.environ.get("BROCHURE_MAX_IMAGE_MB", "15")) * 1024 * 1024
@@ -84,4 +84,4 @@ AI_PROVIDER = os.environ.get("BROCHURE_AI_PROVIDER", "")  # ollama | huggingface
 AI_BASE_URL = os.environ.get("BROCHURE_AI_BASE_URL", "")
 AI_MODEL = os.environ.get("BROCHURE_AI_MODEL", "")
 AI_API_KEY = os.environ.get("BROCHURE_AI_API_KEY", "")
-VERSION = "3.3.0"
+VERSION = "3.4.0"

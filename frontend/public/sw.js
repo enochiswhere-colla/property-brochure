@@ -52,9 +52,9 @@ self.addEventListener('fetch', (e) => {
 
   if (u.pathname.startsWith('/ocr/')) {
     // Screenshot reading (tesseract.js) runs in a Web Worker and compiles
-    // WebAssembly. The server CSP (script-src 'self') blocks wasm compile,
-    // so serve the OCR worker/core scripts with a CSP that allows it, and
-    // cache the OCR assets so repeat reads are fast and work offline.
+    // WebAssembly. The server CSP allows it ('wasm-unsafe-eval'); keep the
+    // same allowance on the cached OCR worker/core scripts so repeat reads
+    // work offline and under any older cached shell.
     e.respondWith((async () => {
       const r = await staleWhileRevalidate(e, OCR);
       if (u.pathname.endsWith('.js')) {

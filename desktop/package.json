@@ -1,14 +1,14 @@
 {
-  "description": "Tauri 2 desktop shell for Property Brochure. The UI itself is the existing frontend, served by the brochure-server sidecar; this package only provides the Tauri CLI.",
+  "description": "Tauri 2 desktop shell for Brochures. The UI itself is the existing frontend, served by the brochure-server sidecar; this package only provides the Tauri CLI.",
   "devDependencies": {
     "@tauri-apps/cli": "^2"
   },
-  "name": "property-brochure-desktop",
+  "name": "brochures-desktop",
   "private": true,
   "scripts": {
     "build": "tauri build",
     "dev": "tauri dev",
     "tauri": "tauri"
   },
-  "version": "3.3.0"
+  "version": "3.4.0"
 }

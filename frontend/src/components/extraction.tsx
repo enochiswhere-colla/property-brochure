@@ -2,6 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import {AlertTriangle, CheckCircle2, ClipboardPaste, Copy, Upload} from 'lucide-react';
 import {useStore} from '../lib/store';
+import {ExtensionGuide} from './extensionguide';
 import {fmtNum} from '../lib/utils';
 import {
   buildBookmarkletCode, parseCapture, FAILURE_STATUSES,
@@ -112,7 +113,17 @@ export function ExtractionResultPanel({meta, onAlternative}: {
           ))}
         </div>
       )}
-      {failed && <p className="text-sm mt-3">{t('restrictionNote')}</p>}
+      {failed && (
+        <p className="text-sm mt-3" data-testid="restriction-why">
+          {t(({
+            site_terms: 'whySiteTerms', robots: 'whyRobots',
+            bot_wall: 'whyBotWall', login_wall: 'whyLoginWall',
+            rate_limit: 'whyRateLimit', http_block: 'whyHttpBlock',
+          } as Record<string, string>)[meta.block_type || '']
+            || (meta.status === 'access_restricted'
+              ? 'whyRestrictedGeneric' : 'whyFetchFailed'))}
+        </p>
+      )}
       {!ok && <Alternatives onAlternative={onAlternative} />}
     </div>
   );
@@ -228,10 +239,11 @@ export function BookmarkletPanel({onImport, busy = false, appOrigin}: {
       <p className="text-sm text-amber-700 dark:text-amber-300 mt-3">{t('bookmarkletOldCopy')}</p>
       <p className="text-sm text-amber-700 dark:text-amber-300 mt-2">{t('bookmarkletPopupNote')}</p>
       <p className="text-sm text-amber-700 dark:text-amber-300 mt-2">{t('bookmarkletMobile')}</p>
+      <ExtensionGuide/>
       <div className="flex flex-wrap items-center gap-3 mt-4">
         {/* href intentionally not set through React (it would be blocked);
             the effect above sets the real bookmarklet code via ref. */}
-        <a ref={dragRef} className="btn" draggable
+        <a ref={dragRef} className="btn" draggable tabIndex={0}
           onClick={(e) => { e.preventDefault(); toast(t('bookmarkletDragHint'), 'info'); }}>
           {t('bookmarkletDrag')}
         </a>

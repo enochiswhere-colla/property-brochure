@@ -35,8 +35,15 @@
 - **Urdu text shaping** — PDFs use the bundled Noto Nastaliq Urdu font,
   loaded by the renderer; if Urdu looks broken, ensure `templates/fonts/`
   is present and re-render.
+- **"Cannot start: the screens are ..." / screens look old** — the
+  launcher found `frontend/dist` missing or stale (its
+  `version.txt` stamp does not match this copy's version/source) and
+  Node.js is not installed to rebuild it, so it stopped instead of
+  showing old screens. Install Node 20+ from https://nodejs.org/ and
+  start again, or use a fresh full package that includes
+  `frontend/dist`. A fresh included `frontend/dist` needs no Node.
 - **Port already in use** — another program is on port 8000.
-  `stop-windows.bat` only stops Brochure Generator itself (it checks the
+  `stop-windows.bat` only stops Brochures itself (it checks the
   process identity and reports a foreign program instead of killing it).
   Close the other program, or on Mac/Linux set
   `PORT=8001 ./scripts/run-local.sh`, or change the Docker port mapping.
@@ -52,7 +59,7 @@
   refuses to install it over an older copy. Uninstall the old app first,
   then install; you will type the PC address and sign in again.
 - **Download page link does nothing / file missing** — installer files
-  (`PropertyBrochure-*`) come from a GitHub Release built by CI; they are
+  (`Brochures-*`) come from a GitHub Release built by CI; they are
   not inside the source zip. Use the exact file for your device from the
   release/download page, not a similarly named file.
 - **Phone app cannot reach the PC** — PC on and awake, app running on it,

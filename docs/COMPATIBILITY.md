@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Compatibility Matrix
+# Brochures — Compatibility Matrix
 
 | Platform | Browser | Install | Offline | PDF download | Status |
 |---|---|---|---|---|---|

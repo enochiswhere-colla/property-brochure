@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Send page to Brochures</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <img src="../icons/icon48.png" alt="" width="32" height="32">
+  <h1 id="title">Send page to Brochures</h1>
+  <div class="lang" role="group" aria-label="Language">
+    <button type="button" id="lang-en" aria-pressed="true">EN</button>
+    <button type="button" id="lang-ur" aria-pressed="false">اردو</button>
+  </div>
+</header>
+
+<p id="page-line" class="muted"></p>
+<p id="app-line" class="muted" role="status"></p>
+
+<button type="button" id="capture" class="primary">
+  Send this page to Brochures
+</button>
+<p id="status" role="status" aria-live="polite"></p>
+
+<p id="rights" class="note"></p>
+
+<details>
+  <summary id="settings-title">App address</summary>
+  <label id="app-address-label" for="app-origin">App address</label>
+  <div class="row">
+    <input id="app-origin" type="text" dir="ltr" spellcheck="false"
+           placeholder="http://127.0.0.1:8000">
+    <button type="button" id="save-origin">Save</button>
+  </div>
+  <p id="settings-help" class="muted"></p>
+  <button type="button" id="open-guide" class="link"></button>
+</details>
+
+<script src="payload.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

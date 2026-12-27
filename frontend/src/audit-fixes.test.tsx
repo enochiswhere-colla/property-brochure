@@ -17,6 +17,8 @@ vi.mock('./lib/api', () => ({
   errToast: (...a: any[]) => errToastMock(...a),
   getToken: () => 'test-token',
   pollJob: (...a: any[]) => pollJobMock(...a),
+  uploadWithProgress: (path: string, body: any) =>
+    apiMock(path, {method: 'POST', body}),
 }));
 
 import {CreatePage} from './pages/Create';

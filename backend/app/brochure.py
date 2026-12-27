@@ -1,4 +1,4 @@
-import base64, html, io, json, math, os, re
+import base64, hashlib, html, io, json, math, os, re
 from pathlib import Path
 import segno
 from . import config
@@ -261,7 +261,7 @@ def qr_data_uri(text: str) -> str:
 # (address + marker link + credit still ship), never a guessed pin.
 OSM_CREDIT = "© OpenStreetMap contributors"
 OSM_TILE_ZOOM = 15
-OSM_TILE_UA = ("PropertyBrochure/" + config.VERSION +
+OSM_TILE_UA = ("Brochures/" + config.VERSION +
                " (desktop brochure maker; "
                "https://www.openstreetmap.org/copyright)")
 
@@ -391,6 +391,68 @@ def _v(fields, k):
     f = (fields or {}).get(k) or {}
     return f.get("value") if isinstance(f, dict) else f
 def esc(x): return html.escape(str(x)) if x not in (None, "") else ""
+
+def render_hash(html_text: str, image_files=(), logo_file=None) -> str:
+    """Hash of everything that determines the rendered brochure: the full
+    generated HTML (template + theme CSS, every field/setting/profile
+    value, captions, photo paths in order) plus the actual bytes of each
+    photo and the logo, so a photo replaced at the same path (re-clean,
+    crop, enhance) also changes the hash. Preview and download store and
+    compare this hash: equal hash = the download is the preview the user
+    saw; different hash = something changed since the preview."""
+    h = hashlib.sha256()
+    h.update(b"html\0"); h.update((html_text or "").encode("utf-8", "replace"))
+    for label, files in (("photo", list(image_files or [])),
+                         ("logo", [logo_file] if logo_file else [])):
+        for f in files:
+            h.update(b"\0" + label.encode() + b"\0")
+            try:
+                with open(f, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                        h.update(chunk)
+            except OSError:
+                h.update(b"<missing:" + str(f).encode("utf-8", "replace") + b">")
+    return h.hexdigest()
+
+def _split_text_chunks(text: str, max_chars: int) -> list[str]:
+    """Split long text into page-sized chunks without losing content:
+    paragraph boundaries first, then sentences, then words; a single
+    over-long word is hard-split. Only boundary whitespace is normalised."""
+    text = str(text or "")
+    if len(text) <= max_chars:
+        return [text] if text else []
+    chunks, cur = [], ""
+    def push(piece, sep):
+        nonlocal cur
+        piece = piece.strip()
+        if not piece:
+            return
+        while len(piece) > max_chars:  # one huge word/line: hard split
+            room = max_chars - len(cur) - (len(sep) if cur else 0)
+            if room < 80:
+                if cur: chunks.append(cur); cur = ""
+                room = max_chars
+            cur = (cur + sep + piece[:room]) if cur else piece[:room]
+            piece = piece[room:]
+            chunks.append(cur); cur = ""
+        if cur and len(cur) + len(sep) + len(piece) > max_chars:
+            chunks.append(cur); cur = piece
+        else:
+            cur = (cur + sep + piece) if cur else piece
+    for para in re.split(r"\n\s*\n", text):
+        if len(para) <= max_chars:
+            push(para, "\n\n"); continue
+        for line in para.split("\n"):
+            if len(line) <= max_chars:
+                push(line, "\n"); continue
+            for sent in re.split(r"(?<=[.!؟])\s+", line):
+                if len(sent) <= max_chars:
+                    push(sent, " "); continue
+                for word in sent.split(" "):
+                    push(word, " ")
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 # ---------- contrast correction (WCAG relative luminance) ----------
 def _rgb(hexc):
@@ -583,9 +645,11 @@ def _defaults_css(paper, ink, secondary, accent, template_id=""):
 .brochure .hero-large{{height:148mm}}
 .brochure .hero-medium{{height:130mm}}
 .brochure .hero-small{{height:110mm}}
+.brochure .hero-xsmall{{height:76mm}}
 .brochure[data-layout=digital] .hero-large{{height:640px}}
 .brochure[data-layout=digital] .hero-medium{{height:540px}}
 .brochure[data-layout=digital] .hero-small{{height:460px}}
+.brochure[data-layout=digital] .hero-xsmall{{height:330px}}
 .brochure .cover-no-photo .title{{font-size:40pt;margin-top:14mm}}
 .brochure .cover-no-photo .subtitle{{font-size:15pt}}
 .brochure .block{{margin-top:7mm}}
@@ -680,6 +744,42 @@ def _safety_css(paper, ink, secondary, accent, template_id=""):
  background:{secondary}!important;color:{foot_ink}!important}}
 .brochure[data-layout=digital] .contact{{margin:36px -56px -56px;padding:28px 56px}}
 .brochure .contact-page{{flex:1 1 auto;justify-content:center}}
+/* Structure pages have zero page padding (their inner panel/body carries
+   it), so the digital negative-margin bleed above would push the footer
+   56px past the page edge and clip it. Keep it inside those pages. */
+.brochure[data-layout=digital][data-structure=poster] .page-footer,
+.brochure[data-layout=digital][data-structure=split] .page-footer,
+.brochure[data-layout=digital][data-structure=cinematic] .page-footer,
+.brochure[data-layout=digital][data-structure=sidebar] .page-footer{{margin:0;padding:16px 56px}}
+.brochure[data-layout=digital][data-structure=poster] .contact,
+.brochure[data-layout=digital][data-structure=split] .contact,
+.brochure[data-layout=digital][data-structure=cinematic] .contact,
+.brochure[data-layout=digital][data-structure=sidebar] .contact{{margin:36px 0 0;padding:28px 56px}}
+/* Long text must wrap and shrink, never clip off the fixed-size page.
+   Pagination splits sections across pages; these rules cover the cover
+   and single-line elements that cannot paginate. */
+.brochure .title,.brochure .subtitle,.brochure .price,.brochure .stat-value,
+.brochure .block p,.brochure .specs-table th,.brochure .specs-table td,
+.brochure .feature,.brochure .gallery-item figcaption,
+.brochure .contact-lines,.brochure .page-footer{{overflow-wrap:anywhere}}
+.brochure .title.title-long{{font-size:23pt;line-height:1.25}}
+.brochure .title.title-xlong{{font-size:17pt;line-height:1.3}}
+.brochure[dir=rtl] .title.title-long{{font-size:20pt;line-height:1.8}}
+.brochure[dir=rtl] .title.title-xlong{{font-size:16pt;line-height:1.8}}
+.brochure .subtitle.subtitle-long{{font-size:11pt;line-height:1.5}}
+.brochure .subtitle.subtitle-xlong{{font-size:9.5pt;line-height:1.5}}
+.brochure .price.price-long{{font-size:16pt}}
+.brochure .gallery-item figcaption.caption-long{{font-size:8pt;line-height:1.35}}
+/* Hero size classes must beat theme `.page .hero-img` heights, or the
+   long-title hero shrink above silently does nothing and stats clip. */
+.brochure .page .hero-img.hero-large{{height:148mm}}
+.brochure .page .hero-img.hero-medium{{height:130mm}}
+.brochure .page .hero-img.hero-small{{height:110mm}}
+.brochure .page .hero-img.hero-xsmall{{height:76mm}}
+.brochure[data-layout=digital] .page .hero-img.hero-large{{height:640px}}
+.brochure[data-layout=digital] .page .hero-img.hero-medium{{height:540px}}
+.brochure[data-layout=digital] .page .hero-img.hero-small{{height:460px}}
+.brochure[data-layout=digital] .page .hero-img.hero-xsmall{{height:330px}}
 """
 
 def _override_css(paper, ink, secondary, accent, template_id=""):
@@ -970,58 +1070,148 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
         foot = f'<div class="footer">{esc(footer)}</div>' if footer else ""
         return (f'<div class="contact"><div>{contact_heading()}'
                 f'<div class="contact-lines">{lines}</div>{foot}</div>{qr}</div>')
-    def contact_page():
+    def contact_pages():
+        # Many contact lines (socials etc.) split across closing pages
+        # instead of clipping off one fixed-height page.
         qr = f'<img class="qr" src="{qr_data_uri(qr_target)}" alt="QR code">' if qr_target and vis["qr"] and "qr" in enabled else ""
-        lines = "<br>".join(contact_lines)
-        return ('<div class="page contact-wrap"><div class="page-body"><div class="contact-page">' +
-                contact_heading() +
-                f'<div class="contact-lines">{lines}</div>{qr}</div></div>' +
-                page_footer(contact=True) + "</div>")
+        chunks = [contact_lines[i:i + 12]
+                  for i in range(0, max(len(contact_lines), 1), 12)] or [[]]
+        out = []
+        for i, chunk in enumerate(chunks):
+            lines = "<br>".join(chunk)
+            head = contact_heading() if i == 0 else f'<h2>{esc(L["contact"])}</h2>'
+            out.append(('<div class="page contact-wrap"><div class="page-body"><div class="contact-page">' +
+                        head +
+                        f'<div class="contact-lines">{lines}</div>{qr if i == 0 else ""}</div></div>' +
+                        page_footer(contact=True) + "</div>"))
+        return out
 
     # ---------- content blocks ----------
-    def specs_block():
-        if not (specs and "specs" in enabled): return ""
-        rows = "".join(f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>" for k, v in specs)
-        return (f'<section class="block"><h2 class="block-title">{esc(H["specs"])}</h2>'
-                f'<table class="specs-table">{rows}</table></section>')
-    def area_block():
-        if not area_rows: return ""
+    # Long content paginates WITHIN sections: every section is built as
+    # page-sized units (html, estimated height mm) and the detail-page
+    # partition packs units onto pages. A unit alone always fits one
+    # page, so a 4,500-char description or 60 features flow onto extra
+    # pages instead of clipping off a fixed-height page (proven clip
+    # 630-1080px before this, audit 2026-12-27 section 4).
+    _p2 = tmpl.get("page2", "hairline")
+    # Card/frame/narrow-column page-2 variants run taller than the base
+    # estimate; magazine/sidebar content columns are ~142mm not 182mm.
+    _p2f = {"grid-cards": 1.12, "info-flow": 1.12, "soft-cards": 1.1,
+            "organic-dashed": 1.12, "brutalist": 1.12,
+            "luxury-frame": 1.3, "sidebar-list": 1.28,
+            "magazine-cols": 1.28, "retro-arch": 1.32}.get(_p2, 1.0)
+    _UNIT_CAP_MM = 175.0  # one unit + heading always fits a detail page
+    def _text_est_mm(n_chars):
+        # Measured in Chromium: 1,500 chars = ~177mm section in the
+        # widest body font (Poppins), i.e. ~8.5 chars/mm including the
+        # heading/margin allowance; Nastaliq line-height 2.1 is taller.
+        return (20 + n_chars / (5.0 if rtl else 8.5)) * _p2f
+    def _chunk_by_est(items, est_of, cap=_UNIT_CAP_MM):
+        """Pack items into chunks whose estimated height stays under cap
+        (a single oversized item still gets its own chunk)."""
+        chunks, cur, acc = [], [], 0.0
+        for it in items:
+            e = est_of(it)
+            if cur and acc + e > cap:
+                chunks.append(cur); cur, acc = [], 0.0
+            cur.append(it); acc += e
+        if cur: chunks.append(cur)
+        return chunks
+    def specs_units():
+        if not (specs and "specs" in enabled): return []
+        # Card-grid variants lay rows out 2-3 across with narrow cells;
+        # estimate per card row (max cell height) with cell-width-aware
+        # chars-per-line, measured against Chromium section heights.
+        cols = 2 if _p2 == "grid-cards" else 3 if _p2 == "info-flow" else 1
+        narrow = 0.78 if _p2 in ("sidebar-list", "magazine-cols") else 1.0
+        def cell_est(kv):
+            k, v = str(kv[0]), str(kv[1])
+            if cols == 1:
+                lines = max(math.ceil(len(v) / (34 * narrow)),
+                            math.ceil(len(k) / (20 * narrow)), 1)
+                h = lines * 6.0 + 5.5
+            elif cols == 2:
+                h = (math.ceil(len(k) / 30) * 6.0 +
+                     math.ceil(len(v) / 26) * 7.0 + 6.0)
+            else:
+                h = (math.ceil(len(k) / 20) * 6.0 +
+                     math.ceil(len(v) / 16) * 7.0 + 6.0)
+            return h * _p2f * (1.55 if rtl else 1.0)
+        rows = [specs[i:i + cols] for i in range(0, len(specs), cols)]
+        units = []
+        for chunk_rows in _chunk_by_est(
+                rows, lambda r: max(cell_est(kv) for kv in r) + 2.5,
+                cap=_UNIT_CAP_MM - 26):
+            chunk = [kv for r in chunk_rows for kv in r]
+            rows_html = "".join(f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>"
+                                for k, v in chunk)
+            est = 26 + sum(max(cell_est(kv) for kv in r) + 2.5
+                           for r in chunk_rows)
+            units.append((f'<section class="block"><h2 class="block-title">{esc(H["specs"])}</h2>'
+                          f'<table class="specs-table">{rows_html}</table></section>', est))
+        return units
+    def area_units():
+        if not area_rows: return []
         rows = "".join(
             f'<tr class="{"area-original" if orig else ""}"><td>{esc(u)}</td><td>{esc(v)}</td></tr>'
             for u, v, orig in area_rows)
-        return (f'<section class="block"><h2 class="block-title">{esc(H["area_conv"])}</h2>'
-                f'<table class="area-table"><tr><th>{esc(H["unit"])}</th><th>{esc(H["area"])}</th></tr>'
-                f'{rows}</table></section>')
-    def features_block():
-        if "features" not in enabled or not (all_feats or nearby): return ""
-        out = ""
-        if all_feats:
-            out += (f'<section class="block"><h2 class="block-title">{esc(H["features"])}</h2>'
-                    '<ul class="features features-grid">' +
-                    "".join(f'<li class="feature">{esc(f)}</li>' for f in all_feats) + "</ul></section>")
-        if nearby:
-            out += (f'<section class="block"><h2 class="block-title">{esc(H["nearby"])}</h2>'
-                    '<ul class="features features-grid">' +
-                    "".join(f'<li class="feature">{esc(f)}</li>' for f in nearby) + "</ul></section>")
-        return out
-    def desc_block():
-        if not desc: return ""
-        if "overview" not in enabled and "description" not in enabled: return ""
-        text = desc[:4000] + ("…" if len(desc) > 4000 else "")
+        return [(f'<section class="block"><h2 class="block-title">{esc(H["area_conv"])}</h2>'
+                 f'<table class="area-table"><tr><th>{esc(H["unit"])}</th><th>{esc(H["area"])}</th></tr>'
+                 f'{rows}</table></section>', 95 * _p2f)]  # measured ~88mm + margin
+    def _feature_units(items, heading):
+        if not items: return []
+        cols = 2 if _p2 in ("poster-bands", "magazine-cols") else 3
+        # Chars per line inside one grid cell (narrower in sidebar/magazine).
+        cpl = (30 if cols == 2 else 14 if _p2 in ("sidebar-list", "magazine-cols")
+               else 19)
+        if rtl: cpl = max(8, int(cpl * 0.6))
+        def item_est(f):
+            lines = max(1, math.ceil(len(str(f)) / cpl))
+            return (lines * (9.5 if rtl else 5.6) + 5.5) * _p2f
+        units = []
+        # Pack by whole grid rows so the estimate matches the layout.
+        rows = [items[i:i + cols] for i in range(0, len(items), cols)]
+        for chunk_rows in _chunk_by_est(
+                rows, lambda r: max(item_est(f) for f in r) + 2.5,
+                cap=_UNIT_CAP_MM - 26):
+            chunk = [f for r in chunk_rows for f in r]
+            est = 26 + sum(max(item_est(f) for f in r) + 2.5
+                           for r in chunk_rows)
+            units.append((f'<section class="block"><h2 class="block-title">{esc(heading)}</h2>'
+                          '<ul class="features features-grid">' +
+                          "".join(f'<li class="feature">{esc(f)}</li>' for f in chunk) +
+                          "</ul></section>", est))
+        return units
+    def features_units():
+        if "features" not in enabled: return []
+        return (_feature_units(all_feats, H["features"]) +
+                _feature_units(nearby, H["nearby"]))
+    def desc_units():
+        if not desc: return []
+        if "overview" not in enabled and "description" not in enabled: return []
+        # No length cap: the full description prints, split across pages.
+        max_chars = int((600 if rtl else 1050) / _p2f)
         if len(desc) <= 600 and "overview" in enabled:
-            return (f'<section class="block overview"><h2 class="block-title">{esc(H["overview"])}</h2>'
-                    f'<p>{esc(text)}</p></section>')
-        head = H["description"] if "description" in enabled else H["overview"]
-        cls = "description" if "description" in enabled else "overview"
-        return (f'<section class="block {cls}"><h2 class="block-title">{esc(head)}</h2>'
-                f'<p>{esc(text)}</p></section>')
-    def location_block():
-        if "map-address" not in enabled: return ""
+            head, cls = H["overview"], "overview"
+        else:
+            head = H["description"] if "description" in enabled else H["overview"]
+            cls = "description" if "description" in enabled else "overview"
+        return [(f'<section class="block {cls}"><h2 class="block-title">{esc(head)}</h2>'
+                 f'<p>{esc(chunk)}</p></section>', _text_est_mm(len(chunk)))
+                for chunk in _split_text_chunks(desc, max_chars)]
+    def location_units():
+        if "map-address" not in enabled: return []
         coords = valid_coords(_v(fields, "latitude"), _v(fields, "longitude"))
-        if not loc and not coords: return ""
+        if not loc and not coords: return []
+        units = []
+        if loc:
+            max_chars = int((500 if rtl else 900) / _p2f)
+            for chunk in _split_text_chunks(loc, max_chars):
+                units.append((f'<section class="block address-block"><h2 class="block-title">{esc(H["location"])}</h2>'
+                              f'<p>{esc(chunk)}</p></section>',
+                              _text_est_mm(len(chunk))))
         # Marker link only from known coordinates (never guessed from the
         # address text); no blank map box is ever printed.
-        map_html = ""
         if coords and settings.get("map", True) is not False:
             pic = osm_map_picture(coords[0], coords[1])
             picture = ""
@@ -1043,9 +1233,15 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
                 f'{"نقشے پر مقام دیکھیں" if rtl else "View location on OpenStreetMap"}'
                 f'</a></p>'
                 f'<p class="map-credit">{esc(OSM_CREDIT)}</p>')
-        addr = f'<p>{esc(loc)}</p>' if loc else ""
-        return (f'<section class="block address-block"><h2 class="block-title">{esc(H["location"])}</h2>'
-                f'{addr}{map_html}</section>')
+            units.append((f'<section class="block address-block"><h2 class="block-title">{esc(H["location"])}</h2>'
+                          f'{map_html}</section>', 108 if picture else 48))
+        return units
+    # Single-block wrappers for the sparse one-page merge (guarded small).
+    def specs_block(): return "".join(h for h, _ in specs_units())
+    def area_block(): return "".join(h for h, _ in area_units())
+    def features_block(): return "".join(h for h, _ in features_units())
+    def desc_block(): return "".join(h for h, _ in desc_units())
+    def location_block(): return "".join(h for h, _ in location_units())
     _cap_by_path = {}
     if captions:
         for _p, _c in zip(image_files, captions):
@@ -1055,7 +1251,7 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
         cls = "gallery-1" if n == 1 else "gallery-2" if n == 2 else "gallery-3" if n == 3 else "gallery-4plus"
         figs = "".join(
             f'<figure class="gallery-item">{img_tag(p)}'
-            + (f'<figcaption>{esc(_cap_by_path[str(p)])}</figcaption>' if _cap_by_path.get(str(p)) else "")
+            + (f'<figcaption{" class=\"caption-long\"" if len(_cap_by_path[str(p)]) > 90 else ""}>{esc(_cap_by_path[str(p)])}</figcaption>' if _cap_by_path.get(str(p)) else "")
             + "</figure>" for p in chunk)
         return (f'<section class="block"><h2 class="block-title">{esc(H["gallery"])}</h2></section>'
                 f'<div class="gallery {cls}{" gallery-inline" if inline else ""}">{figs}</div>')
@@ -1079,6 +1275,17 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     has_hero = bool(hero and "hero" in enabled)
     total_photos = len(image_files)
     hero_cls = "hero-large" if total_photos <= 2 else "hero-medium" if total_photos <= 5 else "hero-small"
+    # Long title/address or many stat boxes need cover room: shrink the
+    # hero instead of pushing price/stats off the fixed-height cover.
+    _hero_sizes = ["hero-xsmall", "hero-small", "hero-medium", "hero-large"]
+    def _cap_hero(cap):
+        nonlocal hero_cls
+        if _hero_sizes.index(hero_cls) > _hero_sizes.index(cap):
+            hero_cls = cap
+    if len(title) > 110 or len(loc) > 180 or len(stats) >= 9 or (rtl and len(stats) >= 5):
+        _cap_hero("hero-xsmall")
+    elif len(title) > 60 or len(loc) > 90 or len(stats) >= 5:
+        _cap_hero("hero-small")
     structure = tmpl["structure"]
     cover_overview = ""
     if (desc and len(desc) <= 600 and "overview" in enabled
@@ -1095,10 +1302,17 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
             badge_text = ("برائے فروخت" if purpose == "sale" else "کرائے کے لیے") if rtl \
                 else ("For Sale" if purpose == "sale" else "For Rent")
             badge = f'<span class="badge">{esc(badge_text)}</span>'
+        _title_cls = (" title-xlong" if len(title) > 110 else
+                      " title-long" if len(title) > 60 else "")
         cover_text = (f'<div class="cover cover-text{"" if has_hero else " cover-no-photo"}">{badge}'
-                      f'<h1 class="title">{esc(title)}</h1>')
-        if price: cover_text += f'<div class="price">{price_html}</div>'
-        if loc: cover_text += f'<p class="subtitle">{esc(loc)}</p>'
+                      f'<h1 class="title{_title_cls}">{esc(title)}</h1>')
+        if price:
+            _price_cls = " price-long" if len(price) > 18 else ""
+            cover_text += f'<div class="price{_price_cls}">{price_html}</div>'
+        if loc:
+            _loc_cls = (" subtitle-xlong" if len(loc) > 180 else
+                        " subtitle-long" if len(loc) > 90 else "")
+            cover_text += f'<p class="subtitle{_loc_cls}">{esc(loc)}</p>'
         cover_text += "</div>"
     stats_html = ""
     if stats and "stats" in enabled:
@@ -1119,7 +1333,10 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     # Sparse brochure (no gallery, little detail): keep everything on one
     # filled page instead of a near-empty second page. Split/cinematic covers
     # cannot absorb the extra blocks, so they fall back to standard assembly.
-    merge_all_on_cover = (not gallery_imgs and details_weight < 9)
+    merge_all_on_cover = (not gallery_imgs and details_weight < 9
+                          and len(desc) <= 600 and len(all_feats) + len(nearby) <= 12
+                          and len(specs) <= 10 and len(loc) <= 160
+                          and len(contact_lines) <= 8)
     eff_structure = "standard" if (merge_all_on_cover and structure in ("split", "cinematic")) else structure
     if eff_structure == "poster":
         cover_inner = brand_html + cover_text + hero_html + stats_html
@@ -1147,63 +1364,38 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     pages.append(("cover", "".join(p1)))
 
     if not merge_all_on_cover:
-        # Detail sections in the user's chosen block order. Heavy content is
-        # split across two pages (specifications first, then features /
-        # description / location) so nothing is silently clipped off a
-        # fixed-height A4 page.
-        sections = []
-        _specs_html = specs_block()
-        if _specs_html:
-            _photo = img_tag(specs_photo, "specs-photo") if (specs_photo and "specs" in enabled) else ""
-            sections.append(("specs", _photo + _specs_html))
-        _area_html = area_block()
-        if _area_html:
-            sections.append(("area", _area_html))
-        _feat_html = features_block()
-        if _feat_html: sections.append(("features", _feat_html))
+        # Detail units in the user's chosen block order, packed onto
+        # pages by estimated height. Units are page-sized chunks WITHIN
+        # each section (see specs_units/features_units/desc_units), so
+        # long text flows onto extra pages instead of clipping.
+        # Measured detail page-body height is ~258mm (A4); pack to
+        # 235mm estimated (estimates are calibrated at/above measured
+        # section heights) to leave margin for estimate error.
+        units = []  # (order, html, est_mm)
+        if specs_photo and "specs" in enabled and specs:
+            units.append((_ord("specs"), img_tag(specs_photo, "specs-photo"), 58.0))
+        for h, e in specs_units(): units.append((_ord("specs"), h, e))
+        for h, e in area_units(): units.append((_ord("specs") + 0.5, h, e))
+        for h, e in features_units(): units.append((_ord("features"), h, e))
         if not cover_overview:
-            _desc_html = desc_block()
-            if _desc_html: sections.append(("description", _desc_html))
-        _loc_html = location_block()
-        if _loc_html: sections.append(("map-address", _loc_html))
-        sections.sort(key=lambda kv: _ord("specs") + 0.5 if kv[0] == "area" else _ord(kv[0]))
-        # Rough millimetre estimate of the details content.
-        # Estimates include block titles/margins and the page footer.
-        # The old 230mm fill let Bold Poster's area table run into the
-        # footer; usable detail height is ~245mm, so split at 202mm.
-        _has_map = bool(valid_coords(_v(fields, "latitude"),
-                                     _v(fields, "longitude")))
-        # Card/frame page-2 variants and narrow columns run taller.
-        _p2f = {"grid-cards": 1.12, "info-flow": 1.12, "soft-cards": 1.1,
-                "organic-dashed": 1.12, "brutalist": 1.12,
-                "luxury-frame": 1.3, "sidebar-list": 1.18,
-                "magazine-cols": 1.1, "retro-arch": 1.32}.get(
-                    tmpl.get("page2", ""), 1.0)
-        _sec_mm = {"specs": ((60 if specs_photo else 0) + len(specs) * 9 + 20) * _p2f,
-                   "area": 56 * _p2f,
-                   "features": (((len(all_feats) + 1) // 2 + (len(nearby) + 1) // 2) * 13 + 40) * _p2f,
-                   "description": (min(len(desc), 4000) / 30 + 20) * _p2f,
-                   "map-address": 84 if _has_map else 36}
-        _est_mm = sum(_sec_mm.get(k, 20) for k, _ in sections)
-        detail_pages = []
-        if _est_mm > 202 and len(sections) > 1:
-            # Partition the ordered sections across pages, preserving the
-            # user's block order: start a new page when the estimate fills.
-            cur, acc = [], 0.0
-            for k, h in sections:
-                need = _sec_mm.get(k, 20)
-                if cur and acc + need > 202:
-                    detail_pages.append(cur); cur, acc = [], 0.0
-                cur.append(h); acc += need
-            if cur: detail_pages.append(cur)
-            if len(detail_pages) < 2: detail_pages = []
-        if not detail_pages:
-            detail_pages = [[h for _, h in sections]] if sections else []
-        # Few gallery photos + light details: gallery joins the last details
-        # page instead of its own sparse page.
+            for h, e in desc_units(): units.append((_ord("description"), h, e))
+        for h, e in location_units(): units.append((_ord("map-address"), h, e))
+        units.sort(key=lambda u: u[0])  # stable: chunk order preserved
+        detail_pages, page_ests = [], []
+        cur, acc = [], 0.0
+        for _, h, e in units:
+            if cur and acc + e > 235:
+                detail_pages.append(cur); page_ests.append(acc)
+                cur, acc = [], 0.0
+            cur.append(h); acc += e
+        if cur:
+            detail_pages.append(cur); page_ests.append(acc)
+        # Few gallery photos + light details: gallery joins the last
+        # details page only when it fits by estimate, else its own page.
         inline_gallery = bool(gallery_imgs and len(gallery_imgs) <= 2
-                              and "gallery" in enabled and details_weight < 15)
-        if inline_gallery and detail_pages:
+                              and "gallery" in enabled and details_weight < 15
+                              and detail_pages and page_ests[-1] + 100 <= 235)
+        if inline_gallery:
             detail_pages[-1].append(gallery_block(gallery_imgs, inline=True))
             gallery_imgs = []
         for dp in detail_pages:
@@ -1230,9 +1422,9 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     else:
         pages = [(kind, pg + page_footer() + "</div>") for kind, pg in pages]
         if has_contact_info and "contact" in enabled:
-            pages.append(("contact", contact_page()))
+            pages.extend(("contact", cp) for cp in contact_pages())
         elif has_logo and "contact" in enabled and contact_lines:
-            pages.append(("contact", contact_page()))
+            pages.extend(("contact", cp) for cp in contact_pages())
     # Structure wrappers that span every page: sidebar navigator rail with
     # section number/title, and split-screen side alternation.
     _section_labels = {"cover": "سرورق" if rtl else "Cover",
@@ -1287,9 +1479,131 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
             f'data-layout="{esc(brochure.layout)}" data-template="{tmpl["id"]}" '
             f'data-structure="{structure}" style="{brand_style}">{"".join(pages)}</body></html>')
 
+# ---------- preview = export (single rendering path, Agent B) ----------
+# Divergence found 2026-12-27: the Designs screen preview was a template
+# thumbnail + a separate text card (frontend PropertyStylePreview), NOT
+# the brochure the PDF export prints. The fix: preview HTML is built by
+# the exact same build_html() call/data as export; the only addition is
+# a screen-only shell style (page shadow/spacing for scrolling), marked
+# so tests can strip it and prove byte-equality with the export HTML.
+PREVIEW_SHELL_MARKER = "<!--preview-shell-->"
+_PREVIEW_SHELL_CSS = (
+    "@media screen{body{background:#e8e4dc}"
+    ".brochure .page{margin:0 auto 18px;box-shadow:0 8px 32px rgba(0,0,0,.22)}"
+    ".brochure .page:last-child{margin-bottom:0}}"
+    "@media print{body{background:#fff}}")
+
+def export_html(brochure, prop, profile, image_files, logo_file=None,
+                captions=None) -> str:
+    """The HTML the PDF/PNG export renders. One path, one data set."""
+    return build_html(brochure, prop, profile, image_files, logo_file,
+                      captions=captions)
+
+def add_preview_shell(html_text: str) -> str:
+    """Wrap export HTML for on-screen scrolling without touching content:
+    same title/price/photos/order/labels/company, shell style only."""
+    shell = (PREVIEW_SHELL_MARKER +
+             f'<style data-preview-shell="1">{_PREVIEW_SHELL_CSS}</style>')
+    if "</head>" in html_text:
+        return html_text.replace("</head>", shell + "</head>", 1)
+    return shell + html_text
+
+def strip_preview_shell(html_text: str) -> str:
+    return re.sub(re.escape(PREVIEW_SHELL_MARKER) +
+                  r'<style data-preview-shell="1">.*?</style>', "",
+                  html_text, count=1, flags=re.S)
+
+def build_preview_html(brochure, prop, profile, image_files,
+                       logo_file=None, captions=None) -> str:
+    """PowerPoint-style live preview: identical rendering path and data
+    as export_html(); clicking a style re-runs this with that template."""
+    return add_preview_shell(export_html(
+        brochure, prop, profile, image_files, logo_file, captions=captions))
+
+# ---------- export progress / cancel state machine ----------
+class RenderCancelled(InterruptedError):
+    """Raised when a render is cancelled; main.py maps InterruptedError
+    to job status 'cancelled'."""
+
+_TERMINAL = ("done", "failed", "cancelled", "blocked")
+
+class ExportState:
+    """Progress/cancel state machine shared by export jobs and the UI.
+
+    queued -> running -> done | failed | cancelled | blocked.
+    Progress is monotonic and clamped 0..100; terminal states are
+    immutable; cancel() on a queued job cancels immediately, on a
+    running job sets cancel_requested which the renderer checks
+    between stages/pages (so cancel actually stops the work)."""
+    def __init__(self, kind="render"):
+        self.kind = kind
+        self.status = "queued"
+        self.progress = 0
+        self.message = "Queued"
+        self.cancel_requested = False
+        self.error = ""
+
+    def start(self):
+        if self.status == "queued" and not self.cancel_requested:
+            self.status = "running"
+            self.progress = max(self.progress, 1)
+            self.message = "Working…"
+        return self.snapshot()
+
+    def report(self, pct, message=""):
+        if self.status in _TERMINAL:
+            return self.snapshot()
+        if self.cancel_requested:
+            raise RenderCancelled("Cancelled by user.")
+        if self.status == "queued":
+            self.start()
+        try:
+            pct = int(pct)
+        except (TypeError, ValueError):
+            pct = self.progress
+        self.progress = max(self.progress, min(100, max(0, pct)))
+        if message:
+            self.message = str(message)
+        return self.snapshot()
+
+    def cancel(self):
+        if self.status in _TERMINAL:
+            return self.snapshot()
+        self.cancel_requested = True
+        if self.status == "queued":
+            self.status = "cancelled"
+            self.message = "Cancelled"
+        return self.snapshot()
+
+    def check_cancelled(self):
+        if self.cancel_requested and self.status not in _TERMINAL:
+            raise RenderCancelled("Cancelled by user.")
+        return False
+
+    def finish(self, status="done", message="", error=""):
+        if self.status in _TERMINAL:
+            return self.snapshot()
+        if self.cancel_requested and status == "done":
+            status = "cancelled"
+        self.status = status if status in _TERMINAL else "failed"
+        if self.status == "done":
+            self.progress = 100
+        self.message = message or self.status.title()
+        if error:
+            self.error = str(error)
+        return self.snapshot()
+
+    def snapshot(self):
+        return {"kind": self.kind, "status": self.status,
+                "progress": self.progress, "message": self.message,
+                "cancel_requested": self.cancel_requested,
+                "error": self.error,
+                "terminal": self.status in _TERMINAL}
+
 _render_executor = None
 
-def render(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str) -> list[Path]:
+def render(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str,
+           progress=None, cancel_check=None) -> list[Path]:
     """Render via Playwright Chromium: pdf (A4/digital), png/jpg page images.
 
     Always on one dedicated render thread holding the warm browser
@@ -1300,21 +1614,74 @@ def render(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str) -> l
     job-runner thread). Renders serialise on that thread -- fine for a
     single-user desktop app, and it bounds Chromium instances to one.
     Waits for load + document.fonts.ready instead of
-    networkidle+400ms: all assets are local file/data URIs."""
+    networkidle+400ms: all assets are local file/data URIs.
+    progress(pct, message) is called between stages and per page;
+    cancel_check() -> True (or progress raising InterruptedError, as
+    main.py's job progress does) stops the render with RenderCancelled
+    and removes partial output files from this run."""
+    if cancel_check is not None and cancel_check():
+        raise RenderCancelled("Cancelled by user.")
     global _render_executor
     if _render_executor is None:
         from concurrent.futures import ThreadPoolExecutor
         _render_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="brochure-render")
     return _render_executor.submit(
-        _render_impl, html_text, out_dir, stem, layout, fmt).result()
+        _render_impl, html_text, out_dir, stem, layout, fmt,
+        progress, cancel_check).result()
 
-def _render_impl(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str) -> list[Path]:
+def start_render(html_text: str, out_dir: Path, stem: str, layout: str,
+                 fmt: str, state: ExportState | None = None):
+    """Background export: returns (future, ExportState). The caller
+    polls state.snapshot() for progress and calls state.cancel() to
+    stop; the renderer checks between stages/pages. Never blocks the
+    calling (UI/API) thread."""
+    state = state or ExportState()
+    def _run():
+        state.start()
+        try:
+            files = render(html_text, out_dir, stem, layout, fmt,
+                           progress=state.report,
+                           cancel_check=lambda: state.cancel_requested)
+        except RenderCancelled:
+            state.finish("cancelled", "Cancelled")
+            raise
+        except Exception as e:
+            state.finish("failed", "Failed", str(e))
+            raise
+        state.finish("done", "Done")
+        return files
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=1,
+                              thread_name_prefix="brochure-export")
+    return pool.submit(_run), state
+
+def _render_impl(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str,
+                 progress=None, cancel_check=None) -> list[Path]:
+    def _report(pct, msg):
+        if cancel_check is not None and cancel_check():
+            raise RenderCancelled("Cancelled by user.")
+        if progress is not None:
+            progress(pct, msg)  # may raise InterruptedError to cancel
     from .browser import warm_browser
+    _report(5, "Preparing pages…")
     out_dir.mkdir(parents=True, exist_ok=True)
     html_path = out_dir / f"{stem}.html"
     html_path.write_text(html_text)
     files = []
+    try:
+        return _render_pages(html_text, out_dir, stem, layout, fmt,
+                             html_path, files, _report)
+    except BaseException:
+        # Cancel/failure leaves no half-made export behind.
+        for f in files:
+            try: f.unlink(missing_ok=True)
+            except Exception: pass
+        raise
+
+def _render_pages(html_text, out_dir, stem, layout, fmt, html_path, files,
+                  _report) -> list[Path]:
+    from .browser import warm_browser
     with warm_browser() as browser:
         page = None
         try:
@@ -1322,12 +1689,15 @@ def _render_impl(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str
                 page = browser.new_page(viewport={"width": 1080, "height": 1350}, device_scale_factor=2)
             else:
                 page = browser.new_page(viewport={"width": 794, "height": 1123}, device_scale_factor=2)
+            _report(15, "Opening brochure…")
             page.goto(html_path.as_uri(), wait_until="load", timeout=60000)
+            _report(35, "Loading photos and fonts…")
             try:
                 page.evaluate(
                     "async () => { await document.fonts.ready; return true; }")
             except Exception:
                 pass  # fonts are local; render proceeds regardless
+            _report(55, "Making PDF…" if fmt == "pdf" else "Making page images…")
             if fmt == "pdf":
                 pdf_path = out_dir / f"{stem}.pdf"
                 if layout == "digital":
@@ -1339,10 +1709,15 @@ def _render_impl(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str
                 else:
                     page.pdf(path=str(pdf_path), format="A4", print_background=True,
                              margin={"top":"0","bottom":"0","left":"0","right":"0"})
+                _report(92, "Finishing PDF…")
                 files.append(pdf_path)
             else:
                 count = page.evaluate("document.querySelectorAll('.page').length")
                 for i in range(count):
+                    # Chunked per page: progress + a real cancel point
+                    # between pages, never one long uninterruptible run.
+                    _report(55 + int(40 * i / max(1, count)),
+                            f"Page {i + 1} of {count}…")
                     el = page.query_selector_all(".page")[i]
                     p = out_dir / f"{stem}-page{i+1}.{fmt}"
                     el.screenshot(path=str(p), type="jpeg" if fmt == "jpg" else "png",
@@ -1354,4 +1729,5 @@ def _render_impl(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str
                     page.close()
                 except Exception:
                     pass
+    _report(100, "Done")
     return files

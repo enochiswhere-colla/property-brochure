@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Installation
+# Brochures — Installation
 
 ## Option A: Docker (easiest)
 Needs Docker Desktop (Windows/macOS) or Docker Engine (Linux).
@@ -27,9 +27,12 @@ macOS/Linux:
 First run installs backend dependencies, Playwright Chromium, and builds the
 frontend. Then open http://localhost:8000. The backend serves the built
 frontend itself, so refresh/deep links such as http://localhost:8000/login
-and /create work. After updating the code, rebuild the frontend once
-(`cd frontend && npm install && npm run build`) — run-local.sh only builds
-it when `frontend/dist` is missing.
+and /create work. After updating the code, just start again:
+`run-local.sh` (and `start-windows.bat`) check the
+`frontend/dist/version.txt` stamp (version + source hash) and source
+timestamps, rebuild stale screens when Node 20+ is available, and
+stop with a plain message instead of running stale screens when it
+is not. A present, fresh `frontend/dist` needs no Node.
 
 ## Option C: Hosted (multi-organization)
 See HOSTING.md. Set `DATABASE_URL=postgresql+psycopg://…` (install `psycopg`),

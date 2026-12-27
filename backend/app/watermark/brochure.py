@@ -189,7 +189,7 @@ def make_brochure_page(image, property_info: dict, page_size: tuple[int, int] = 
     page = Image.new("RGB", (W, H), (255, 255, 255))
     draw = ImageDraw.Draw(page)
 
-    brand = str(property_info.get("brand_name") or "Property Brochure")
+    brand = str(property_info.get("brand_name") or "")
     title = str(property_info.get("title") or "Property for Sale")
     price = str(property_info.get("price") or "")
     location = str(property_info.get("location") or "")
@@ -207,7 +207,7 @@ def make_brochure_page(image, property_info: dict, page_size: tuple[int, int] = 
     # Header
     draw.rectangle((0, 0, W, 118), fill=navy)
     draw.text((48, 34), brand, font=_load_font(44), fill=(255, 255, 255))
-    header_right = "PROPERTY BROCHURE"
+    header_right = "PROPERTY DETAILS"
     f_small = _load_font(24)
     draw.text((W - 48 - draw.textlength(header_right, font=f_small), 48), header_right, font=f_small, fill=(210, 220, 240))
 

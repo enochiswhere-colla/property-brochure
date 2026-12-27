@@ -1,0 +1,11 @@
+{
+  "description": "Edge/Chrome capture extension for the Brochures app. Tests use only the Node standard library.",
+  "name": "brochure-capture-extension",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "zip": "python3 tools/build_zip.py"
+  },
+  "type": "commonjs",
+  "version": "3.4.0"
+}

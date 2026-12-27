@@ -1,6 +1,6 @@
-# Friend prompt relayed by Waleed 2026-12-26 — Repair and finish Brochure Generator v3.3
+# Friend prompt relayed 2026-12-26 — Repair and finish Brochures v3.3 (historical record; current version is 3.4.0)
 
-Waleed's direction: after finishing current software fixes, check this prompt, find what is missing, fix it, test again.
+Direction given with it: after finishing current software fixes, check this prompt, find what is missing, fix it, test again.
 
 Complaints: link incomplete; paste HTML incomplete/no images; conflicts; no input method complete; poor UI/UX.
 

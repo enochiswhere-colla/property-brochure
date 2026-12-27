@@ -5,18 +5,29 @@ from pathlib import Path
 from fastapi import FastAPI, Depends, Request, UploadFile, File, Form, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 from . import config, models, security, extraction, brochure as brochure_mod, ai as ai_mod
+from . import source_merge as sm
+from . import photos as photo_mod
 from . import watermark_service as wm
 from .db import get_db, init_db, SessionLocal
-from .images import process_image, transform_image, phash, phash_distance
+from .images import process_image, transform_image, phash, phash_distance, blur_score
 from .parser import (parse_text, clean_description, generate_description, detect_branding,
                      completeness as calc_completeness, split_features, missing_fields)
 from .utils import field as make_field, format_pkr
+from .photo_labels import LABEL_OPTIONS, validate_photo_label, normalize_photo_label, arrange_photos
+from .manual_completeness import honest_completeness
+from .screenshot_photos import extract_screenshot_photos
 
-app = FastAPI(title="Property Brochure API", version=config.VERSION, docs_url="/api/docs", openapi_url="/api/openapi.json")
+# Saved-page/capture uploads run to config.MAX_UPLOAD_BYTES (64 MB);
+# Starlette's default 1 MB multipart part cap would reject them (and
+# large screenshot/photo form fields) before our own caps apply.
+app = FastAPI(title="Brochures API", version=config.VERSION,
+              docs_url="/api/docs", openapi_url="/api/openapi.json",
+              form_limits={"max_part_size": config.MAX_UPLOAD_BYTES})
 
 app.add_middleware(CORSMiddleware, allow_origin_regex=r"(https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?|https://appassets\.androidplatform\.net)",
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -27,8 +38,13 @@ async def security_headers(request: Request, call_next):
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "same-origin"
+    # 'wasm-unsafe-eval' + worker-src: screenshot OCR (tesseract.js) runs
+    # in a same-origin Web Worker and compiles WebAssembly. Without it the
+    # first OCR read (before any service worker controls the page, and in
+    # the Tauri desktop webview served by this sidecar) is blocked.
     resp.headers["Content-Security-Policy"] = ("default-src 'self'; img-src 'self' data: blob:; "
-        "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'")
+        "style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; "
+        "worker-src 'self'; connect-src 'self'; frame-ancestors 'none'")
     resp.headers["X-Request-ID"] = secrets.token_hex(8)
     return resp
 
@@ -67,10 +83,30 @@ async def _read_capped(file: UploadFile, cap: int) -> bytes:
         chunks.append(chunk)
     return b"".join(chunks)
 
+def _render_hashes(b) -> dict:
+    """Stored render hashes per format (incl. "preview"): the hash of
+    the full payload+template+photos that produced each rendered file.
+    Kept under "_hashes" inside the rendered JSON; never a format."""
+    h = (b.rendered or {}).get("_hashes")
+    return dict(h) if isinstance(h, dict) else {}
+
+def _clear_rendered_files(b):
+    """Drop rendered files after an edit (never serve stale output) but
+    keep the hashes, so a later download can still tell whether the
+    content changed since the preview the user saw and warn."""
+    hashes = _render_hashes(b)
+    b.rendered = {"_hashes": hashes} if hashes else {}
+
+async def _offload(fn, *args, **kwargs):
+    """Run heavy synchronous work in the threadpool, never on the event
+    loop: an async endpoint that crunches inline freezes job polling
+    and Cancel for every other request until it finishes."""
+    return await run_in_threadpool(fn, *args, **kwargs)
+
 def _clear_rendered(db, brochure_ids):
     for bid in brochure_ids:
         b = db.get(models.Brochure, bid)
-        if b: b.rendered = {}
+        if b: _clear_rendered_files(b)
 
 def _invalidate_rendered(db, property_id=None, profile_id=None,
                          org_id=None, brochure_id=None):
@@ -302,10 +338,37 @@ def _replacement_out(im) -> dict:
             "match_confidence": float(
                 getattr(im, "replacement_confidence", 0.0) or 0.0)}
 
-def image_json(im):
+def _file_version(im, rel_path) -> str:
+    """Cache-busting version for an image file URL: changes whenever
+    the file on disk changes (re-clean overwrites the same path), so
+    before/after never shows a stale cached copy."""
+    try:
+        st = (config.DATA_DIR / str(rel_path)).stat()
+        return f"{st.st_mtime_ns:x}-{st.st_size:x}"
+    except Exception:
+        ts = getattr(im, "clean_updated_at", None)
+        base = str(int(ts.timestamp() * 1000)) if ts else \
+            (getattr(im, "content_hash", "") or "0")[:12]
+        return base
+
+
+def _vurl(im, suffix, rel_path):
+    return f"/api/images/{im.id}/{suffix}?v={_file_version(im, rel_path)}"
+
+
+def image_json(im, db=None):
     cleaned = bool(getattr(im, "cleaned_path", None))
-    return {"id": im.id, "property_id": im.property_id, "url": f"/api/images/{im.id}/file",
-            "thumb_url": f"/api/images/{im.id}/thumb", "width": im.width, "height": im.height,
+    _cjob = _clean_job_for(db, im.id, im.org_id) if db is not None else None
+    _room = photo_mod.normalize_room_label(getattr(im, "room_label", ""))
+    if not _room or _room == "other":
+        _room = normalize_photo_label(getattr(im, "label", "") or "other")
+    _room = _room or "other"
+    return {"id": im.id, "property_id": im.property_id,
+            "url": _vurl(im, "file", wm.effective_rel_path(im)),
+            "thumb_url": _vurl(im, "thumb",
+                               wm.effective_thumb_rel_path(im)
+                               or im.file_path),
+            "width": im.width, "height": im.height,
             "bytes": im.bytes, "caption": im.caption, "included": im.included, "is_main": im.is_main,
             "sort_order": im.sort_order, "warnings": im.warnings or [], "source": im.source,
             # watermark auto-clean contract (workstream C)
@@ -326,10 +389,18 @@ def image_json(im):
                                  .get("clean_gate") or {}).get("damage_gate_pass"),
             "logo_found": any((r or {}).get("type") == "exact_logo"
                               for r in (getattr(im, "clean_regions", None) or [])),
-            "cleaned_url": f"/api/images/{im.id}/cleaned-file" if cleaned else None,
-            "cleaned_thumb_url": (f"/api/images/{im.id}/cleaned-thumb"
+            "cleaned_url": (_vurl(im, "cleaned-file", im.cleaned_path)
+                            if cleaned else None),
+            "cleaned_thumb_url": (_vurl(im, "cleaned-thumb",
+                                        im.cleaned_thumb_path)
                                   if getattr(im, "cleaned_thumb_path", None) else None),
-            "original_url": f"/api/images/{im.id}/original-file",
+            "original_url": _vurl(im, "original-file",
+                                  getattr(im, "original_path", None)
+                                  or im.file_path),
+            # Before/after basis: the working (cropped) photo the
+            # cleaned copy was made from — same crop both sides.
+            "working_url": _vurl(im, "working-file", im.file_path),
+            "before_url": _vurl(im, "working-file", im.file_path),
             "rights_status": wm.normalize_rights(getattr(im, "rights_status", "unknown")),
             "rights_confirmed": getattr(im, "rights_confirmed_at", None) is not None,
             "rights_confirmed_at": (im.rights_confirmed_at.isoformat()
@@ -352,18 +423,36 @@ def image_json(im):
                 getattr(im, "replacement_confidence", 0.0) or 0.0),
             "replacement_source": getattr(im, "replacement_source", "") or "",
             "replacement_needed": wm.replacement_needed(im),
-            "replacement_url": (f"/api/images/{im.id}/replacement-file"
+            "replacement_url": (_vurl(im, "replacement-file",
+                                      im.replacement_path)
                                 if getattr(im, "replacement_path", None) else None),
             "replacement_thumb_url": (
-                f"/api/images/{im.id}/replacement-thumb"
+                _vurl(im, "replacement-thumb", im.replacement_thumb_path)
                 if getattr(im, "replacement_thumb_path", None) else None),
             "enhanced": _enhanced_out(im),
             "enhance_applied": getattr(im, "enhance_applied", None) or [],
-            "enhanced_url": (f"/api/images/{im.id}/enhanced-file"
+            "enhanced_url": (_vurl(im, "enhanced-file", im.enhanced_path)
                              if _enhanced_out(im) else None),
+            "label": _room,
+            "room_label": _room,
+            "room_label_confidence": float(
+                getattr(im, "room_label_confidence", 0.0) or 0.0),
+            "room_label_user_set": bool(
+                getattr(im, "room_label_user_set", False)),
+            "blur_score": float(getattr(im, "blur_score", 0.0) or 0.0),
+            "cover_score": (float(getattr(im, "cover_score", 0.0) or 0.0)
+                            if math.isfinite(float(getattr(im, "cover_score", 0.0) or 0.0)) else -999.0),
+            "is_main_user_set": bool(getattr(im, "is_main_user_set", False)),
+            "source_bbox": getattr(im, "source_bbox", None) or {},
+            "detection_confidence": float(
+                getattr(im, "detection_confidence", 0.0) or 0.0),
             "source_url": getattr(im, "source_url", None),
             "source_site": getattr(im, "source_site", "") or "",
-            "content_hash": getattr(im, "content_hash", "") or ""}
+            "clean_job_id": _cjob.id if _cjob else None,
+            "clean_queue_position": (_queue_position(db, _cjob)
+                                     if _cjob else 0),
+            "content_hash": getattr(im, "content_hash", "") or "",
+            "phash": getattr(im, "phash", "") or ""}
 def property_json(db, p, imgs=None):
     if imgs is None:
         imgs = db.scalars(select(models.PropertyImage).where(models.PropertyImage.property_id == p.id)
@@ -389,7 +478,11 @@ def property_json(db, p, imgs=None):
             "previous_branding": p.previous_branding or {},
             "extracted_at": p.extracted_at.isoformat() if p.extracted_at else None,
             "photo_warnings": wm.brochure_photo_warnings(imgs),
-            "images": [image_json(i) for i in imgs]}
+            # Present only on the response right after an
+            # "add more details" merge (transient, not stored).
+            "manual_photo_order": bool(getattr(p, "manual_photo_order", False)),
+            "merge_report": getattr(p, "_merge_report", None),
+            "images": [image_json(i, db) for i in imgs]}
 def _blocking_conflicts(prop):
     """Unresolved conflicts that must stop brochure/PDF creation:
     two strong sources for the same property disagree (parser marks
@@ -432,11 +525,39 @@ def brochure_json(b, db=None):
                                if db is not None else []),
             "template_id": b.template_id, "layout": b.layout, "language": b.language,
             "status": b.status, "title": b.title, "settings": b.settings or {},
-            "rendered": list((b.rendered or {}).keys()),
+            "rendered": [k for k in (b.rendered or {}) if not k.startswith("_")],
+            "preview_render_hash": _render_hashes(b).get("preview"),
             "deleted": bool(b.deleted_at),
             "created_at": b.created_at.isoformat() if b.created_at else None,
             "updated_at": b.updated_at.isoformat() if b.updated_at else None}
-def job_json(j):
+# Two job lanes, one worker each: interactive work (preview, reading a
+# listing, rendering a download) never waits behind a long photo clean
+# or AI-model download, and vice versa. Within a lane, lower priority
+# number runs first, then FIFO.
+JOB_LANES = {"interactive": ("preview", "extract", "extract_input", "render"),
+             "heavy": ("clean", "ai_setup")}
+JOB_PRIORITY = {"preview": 0, "extract": 1, "extract_input": 1, "render": 2,
+                "clean": 0, "ai_setup": 1}
+
+def _lane_of(kind):
+    return "heavy" if kind in JOB_LANES["heavy"] else "interactive"
+
+def _queue_position(db, job):
+    """1-based place in its lane's queue; 0 when not queued."""
+    if db is None or job.status != "queued":
+        return 0
+    kinds = JOB_LANES[_lane_of(job.kind)]
+    queued = db.scalars(select(models.Job).where(
+        models.Job.status == "queued",
+        models.Job.kind.in_(kinds))).all()
+    queued.sort(key=lambda j: (JOB_PRIORITY.get(j.kind, 5),
+                               j.created_at, j.id))
+    for i, j in enumerate(queued):
+        if j.id == job.id:
+            return i + 1
+    return 0
+
+def job_json(j, db=None):
     result = dict(j.result or {})
     result.pop("detail", None)  # raw exception text never leaves the server
     if isinstance(result.get("extraction"), dict):
@@ -444,7 +565,29 @@ def job_json(j):
     return {"id": j.id, "job_id": j.id, "kind": j.kind, "status": j.status, "progress": j.progress,
             "message": j.message, "property_id": j.property_id, "brochure_id": j.brochure_id,
             "error": j.error, "fix": j.fix, "result": result,
+            "queue_position": _queue_position(db, j),
+            "cancel_requested": bool(j.cancel_requested),
             "extraction": result.get("extraction")}
+
+def _clean_job_for(db, image_id, org_id):
+    """The queued/running clean job for one photo, if any."""
+    if db is None:
+        return None
+    for job in db.scalars(select(models.Job).where(
+            models.Job.org_id == org_id, models.Job.kind == "clean",
+            models.Job.status.in_(("queued", "running")))).all():
+        if (job.payload or {}).get("image_id") == image_id:
+            return job
+    return None
+
+def _reset_clean_after_cancel(db, job):
+    """A cancelled clean must not leave the photo pending/cleaning
+    forever (the UI would poll a dead job). Delegates to the
+    watermark service reset, which restores the pre-job status
+    (not always "none") and never clobbers a newer queued clean."""
+    if job.kind != "clean":
+        return
+    wm.reset_after_cancel(db, job)
 
 def set_refresh_cookie(resp: Response, token: str):
     resp.set_cookie("app_refresh", token, httponly=True, samesite="lax",
@@ -531,10 +674,18 @@ def _validate_profile(body):
                 err(400, "A profile entry is too long.", "validation",
                     "Shorten the social/colour entries and try again.")
 
-class ExtractUrlIn(BaseModel): url: str = Field(max_length=2048)
+class ExtractUrlIn(BaseModel):
+    url: str = Field(max_length=2048)
+    # "Add more details to this property": merge into this property
+    # instead of creating a new one (must belong to the user's org).
+    merge_into_property_id: str | None = Field(None, max_length=64)
 class PasteIn(BaseModel):
     content: str = Field(max_length=2_000_000); kind: str = "text"
     source_url: str | None = Field(None, max_length=2048)
+    merge_into_property_id: str | None = Field(None, max_length=64)
+    # background=true: run as a job (progress + cancel), return job_id.
+    # Default keeps the synchronous response old clients expect.
+    background: bool = False
 class ScreenshotsIn(BaseModel):
     # One OCR text per screenshot, in the order the user added them.
     # Reading happens on the user's device; only the words are sent.
@@ -542,10 +693,13 @@ class ScreenshotsIn(BaseModel):
     # >12 screenshots (a Field cap would 422 before it runs).
     ocr_texts: list[str] = Field([])
     source_url: str | None = Field(None, max_length=2048)
+    merge_into_property_id: str | None = Field(None, max_length=64)
+    background: bool = False
 class ManualIn(BaseModel):
     fields: dict = Field({}, max_length=100); features: list = Field([], max_length=100)
     amenities: list = Field([], max_length=100); nearby: list = Field([], max_length=100)
     extra_specs: list = Field([], max_length=100)
+    merge_into_property_id: str | None = Field(None, max_length=64)
 class CaptureIn(BaseModel):
     source_url: str | None = Field(None, max_length=2048)
     title: str = Field("", max_length=1000)
@@ -561,6 +715,8 @@ class CaptureIn(BaseModel):
     # partial photo set is reported instead of silently looking complete.
     photo_failures: list = Field([], max_length=200)
     photo_report: dict | list | None = None
+    merge_into_property_id: str | None = Field(None, max_length=64)
+    background: bool = False
 class PropertyPatchIn(BaseModel):
     fields: dict = Field({}, max_length=100)
     features: list | None = Field(None, max_length=100)
@@ -575,8 +731,23 @@ class ImagePatchIn(BaseModel):
     # user classification verdict (own_branding keep-teach / platform /
     # uncertain / none), persisted as a user-set verdict.
     enhanced: bool | None = None; wm_class: str | None = None
+    label: str | None = Field(None, max_length=30)
+    room_label: str | None = Field(None, max_length=30)
 class CleanIn(BaseModel):
     confirm_rights: bool = False; prefer: str = "auto"
+class ManualCleanIn(BaseModel):
+    # Brush strokes in normalized working-photo coordinates.
+    strokes: list[dict] = Field([], max_length=200)
+    confirm_rights: bool = False; prefer: str = "auto"
+class CleanMaskIn(BaseModel):
+    confirm_rights: bool = False; strokes: list = Field([], max_length=200)
+    rights_basis: str | None = None; expected_version: int | None = None
+class CleanMaskUndoIn(BaseModel):
+    expected_version: int | None = None
+class TemplatePreviewIn(BaseModel):
+    property_id: str; template_id: str; layout: str = "a4"
+    language: str = "en"; profile_id: str | None = None
+    settings: dict = Field({}, max_length=100)
 class ReorderIn(BaseModel): property_id: str; ordered_ids: list[str] = Field(max_length=500)
 class TransformIn(BaseModel): rotate: int = 0; crop: dict | None = None
 class BrandingProposeIn(BaseModel): property_id: str; profile_id: str
@@ -592,6 +763,7 @@ class BrochurePatchIn(BaseModel):
     profile_id: str | None = None; title: str | None = Field(None, max_length=500)
     settings: dict | None = Field(None, max_length=100); status: str | None = None
 class RenderIn(BaseModel): format: str = "pdf"
+class PreviewIn(BaseModel): background: bool = False
 class AiPolishIn(BaseModel): property_id: str
 class PresetIn(BaseModel): name: str = Field(min_length=1, max_length=200); data: dict = Field({}, max_length=100)
 
@@ -976,18 +1148,15 @@ def delete_profile(profile_id: str, db: Session = Depends(get_db), user=Depends(
     logo = p.logo_path
     for b in db.scalars(select(models.Brochure).where(models.Brochure.profile_id == p.id)).all():
         b.profile_id = None
-        b.rendered = {}
+        _clear_rendered_files(b)
     db.delete(p); db.commit()
     if logo:
         try: abs_path(logo, user.org_id).unlink(missing_ok=True)
         except Exception: pass
     return {"message": "Profile deleted."}
 
-@app.post("/api/profiles/{profile_id}/logo")
-async def upload_logo(profile_id: str, file: UploadFile = File(...),
-                      db: Session = Depends(get_db), user=Depends(current_user)):
+def _upload_logo_sync(db, user, profile_id, data):
     p = org_get(db, models.CompanyProfile, profile_id, user, "Profile")
-    data = await _read_capped(file, 5 * 1024 * 1024)
     if len(data) > 5 * 1024 * 1024:
         err(413, "Logo is larger than 5 MB.", "too_large", "Upload a smaller logo file.")
     dest = org_dir(user.org_id) / "logos"; dest.mkdir(exist_ok=True)
@@ -1010,6 +1179,13 @@ async def upload_logo(profile_id: str, file: UploadFile = File(...),
     db.commit()
     return {"logo_url": f"/api/profiles/{p.id}/logo-file", "has_transparency": has_transparency,
             "warnings": warnings}
+
+@app.post("/api/profiles/{profile_id}/logo")
+async def upload_logo(profile_id: str, file: UploadFile = File(...),
+                      db: Session = Depends(get_db), user=Depends(current_user)):
+    org_get(db, models.CompanyProfile, profile_id, user, "Profile")
+    data = await _read_capped(file, 5 * 1024 * 1024)
+    return await _offload(_upload_logo_sync, db, user, profile_id, data)
 
 @app.get("/api/profiles/{profile_id}/logo-file")
 def logo_file(profile_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -1061,7 +1237,7 @@ def load_demo_data(db: Session = Depends(get_db), user=Depends(current_user)):
             prop = cand; break
     if not prop:
         def f(v): return make_field(v, "manual", "demo", 1.0, verified=True)
-        prop = models.Property(org_id=user.org_id, status="ready", completeness=1.0, fields={
+        demo_fields = {
             "title": f("Sample: 5 Marla House for Sale in DHA Phase 6, Lahore"),
             "category": f("house"), "purpose": f("sale"),
             "price_amount": f(25000000), "price_currency": f("PKR"),
@@ -1071,7 +1247,10 @@ def load_demo_data(db: Session = Depends(get_db), user=Depends(current_user)):
             "bedrooms": f(4), "bathrooms": f(4), "kitchens": f(1),
             "floors": f(2), "parking": f(1),
             "description_clean": f("Sample description. This is demo data created only "
-                                   "because you asked for it; replace it with a real listing.")},
+                                   "because you asked for it; replace it with a real listing.")}
+        prop = models.Property(org_id=user.org_id, status="ready",
+            completeness=honest_completeness(demo_fields, photos_count=0)["completeness"],
+            fields=demo_fields,
             features=[f("Terrace"), f("Near Park")], amenities=[], nearby=[])
         db.add(prop); db.flush()
     audit(db, user, "demo_load", "explicit demo data request"); db.commit()
@@ -1096,8 +1275,9 @@ def _filter_embedded_photos(blobs):
     Drops tiny images by ACTUAL dimensions (<200px on either side —
     96x96 icons and map thumbnails the capture script swept up),
     unreadable payloads, exact duplicates and near-duplicates (phash
-    distance <= 5, keeping the larger copy). Kept photos are sorted
-    largest-first so the main photo is the largest real photo.
+    distance <= 5, keeping the SHARPEST copy by blur score + area).
+    Kept photos stay in gallery sequence; cover choice and ordering
+    happen in _arrange_photos, not by size here.
     Returns (kept_blobs, stats). Rights handling is untouched: kept
     photos still enter with unknown rights and the rights-gated
     watermark check, exactly as before."""
@@ -1118,7 +1298,9 @@ def _filter_embedded_photos(blobs):
                 img.verify()
             with Image.open(io.BytesIO(blob)) as img:
                 width, height = img.size
-                img_hash = phash(img.convert("RGB"))
+                rgb = img.convert("RGB")
+                img_hash = phash(rgb)
+                sharpness = blur_score(rgb)
         except Exception:
             stats["unreadable"] += 1
             continue
@@ -1131,15 +1313,16 @@ def _filter_embedded_photos(blobs):
             if phash_distance(entry["phash"], img_hash) <= 5:
                 dup_at = i
                 break
+        entry = {"blob": blob, "area": area, "phash": img_hash,
+                 "digest": digest, "width": width, "height": height,
+                 "blur_score": sharpness}
         if dup_at is not None:
             stats["duplicates"] += 1
-            if area > kept[dup_at]["area"]:
-                kept[dup_at] = {"blob": blob, "area": area,
-                                "phash": img_hash, "digest": digest}
+            if photo_mod.dedupe_score(entry) > \
+                    photo_mod.dedupe_score(kept[dup_at]):
+                kept[dup_at] = entry  # sharpest copy, same gallery slot
             continue
-        kept.append({"blob": blob, "area": area,
-                     "phash": img_hash, "digest": digest})
-    kept.sort(key=lambda e: (e["area"], len(e["blob"])), reverse=True)
+        kept.append(entry)
     stats["phashes"] = [e["phash"] for e in kept]
     stats["digests"] = {e["digest"] for e in kept}
     return [e["blob"] for e in kept], stats
@@ -1152,7 +1335,7 @@ def _embedded_filter_warnings(stats) -> list:
                    "they were icons or map thumbnails, not listing photos.")
     if stats.get("duplicates"):
         out.append(f"{stats['duplicates']} duplicate photo(s) were skipped; "
-                   "each photo is included once, largest copy kept.")
+                   "each photo is included once, sharpest copy kept.")
     if stats.get("unreadable"):
         out.append(f"{stats['unreadable']} captured photo(s) could not be read "
                    "and were skipped.")
@@ -1229,7 +1412,21 @@ def _photo_failure_warning(data: dict, saved_urls=None):
             "upload any missing photos yourself.")
 
 
-def save_extracted(db, user, result, source_url=None, method="url", cancel_check=None):
+def _merge_target(db, user, property_id):
+    """Resolve an 'add more details' target inside the user's org.
+    Another org's property (or a deleted one) is simply not found."""
+    if not property_id:
+        return None
+    return org_get(db, models.Property, str(property_id), user, "Property")
+
+
+def save_extracted(db, user, result, source_url=None, method="url",
+                   cancel_check=None, merge_into=None, progress_cb=None):
+    """Save one source's result. With merge_into (a Property), the new
+    source is merged into that property via source_merge: existing
+    values are never erased, disagreements become conflicts for the
+    user to pick, photos dedupe against the ones already saved, and
+    the response carries a plain merge_report."""
     fields = dict(result.get("fields") or {})
     # Split features/amenities/nearby even if a caller merged them.
     feat_vals = [f.get("value") if isinstance(f, dict) else f
@@ -1243,27 +1440,115 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
         v = name.get("value") if isinstance(name, dict) else name
         if v and v not in nearby:
             nearby.append(v)
-    if "description_clean" not in fields:
-        desc = generate_description(fields, features + amenities)
-        if desc:
-            fields["description_clean"] = make_field(
-                desc, "ai_derived", "rule-template", 0.6, original_text="")
     source_label = {"url": "url", "paste_text": "pasted_text", "paste_html": "pasted_html",
                     "upload_html": "upload", "bookmarklet_capture": "bookmarklet_capture",
                     "manual": "manual"}.get(method, method)
     warnings = list(result.get("warnings") or [])
-    prop = models.Property(
-        org_id=user.org_id, source_url=source_url or result.get("source_url"),
-        fields=fields,
-        features=_field_dicts(features, source_label, source_url or ""),
-        amenities=_field_dicts(amenities, source_label, source_url or ""),
-        nearby=_field_dicts(nearby, source_label, source_url or ""),
-        extra_specs=result.get("extra_specs") or [],
-        extraction=result.get("extraction") or {},
-        previous_branding=result.get("previous_branding") or {},
-        warnings=warnings, conflicts=result.get("conflicts") or [],
-        completeness=calc_completeness(fields))
-    db.add(prop); db.flush(); db.commit()
+    merge_report = None
+    existing_images = []
+    if merge_into is not None:
+        prop = merge_into
+        existing_images = db.scalars(select(models.PropertyImage).where(
+            models.PropertyImage.property_id == prop.id)).all()
+        existing = sm.normalize_bundle({
+            "fields": prop.fields or {}, "features": prop.features or [],
+            "amenities": prop.amenities or [], "nearby": prop.nearby or [],
+            "extra_specs": prop.extra_specs or [],
+            # Stale photo-failure warnings from an earlier source must
+            # not keep marking the property incomplete once a later
+            # source brings the photos; fresh failures re-add them.
+            "warnings": [w for w in (prop.warnings or [])
+                         if not re.search(
+                             r"could not (collect|be downloaded)|photo "
+                             r"download is turned off", str(w))],
+            "conflicts": prop.conflicts or [],
+            "previous_branding": prop.previous_branding or {},
+            "source_url": prop.source_url,
+            "images": [{"id": im.id, "source": im.source,
+                        "source_url": im.source_url,
+                        "source_site": im.source_site,
+                        "caption": im.caption, "order": im.sort_order,
+                        "is_main": im.is_main, "included": im.included,
+                        "width": im.width, "height": im.height,
+                        "bytes": im.bytes,
+                        "content_hash": im.content_hash,
+                        "phash": im.phash,
+                        "rights_status": im.rights_status}
+                       for im in existing_images],
+        }, method="manual", source_url=prop.source_url or "")
+        # Stored provenance wins over the placeholder method above.
+        existing["methods"] = list(
+            (prop.extraction or {}).get("methods")
+            or [(prop.extraction or {}).get("method") or "manual"])
+        incoming = sm.normalize_bundle({
+            "fields": fields,
+            "features": _field_dicts(features, source_label,
+                                     source_url or ""),
+            "amenities": _field_dicts(amenities, source_label,
+                                      source_url or ""),
+            "nearby": _field_dicts(nearby, source_label,
+                                   source_url or ""),
+            "extra_specs": result.get("extra_specs") or [],
+            "warnings": warnings,
+            "conflicts": result.get("conflicts") or [],
+            "previous_branding": result.get("previous_branding") or {},
+            "images": result.get("images") or [],
+            "floor_plan_images": result.get("floor_plan_images") or [],
+        }, method=method, source_url=source_url
+            or result.get("source_url") or "")
+        merged = sm.merge_bundles(existing, incoming)
+        update = sm.to_property_update(merged)
+        fields = update["fields"]
+        if "description_clean" not in fields:
+            desc = generate_description(
+                fields,
+                [f.get("value") for f in update["features"]
+                 + update["amenities"] if isinstance(f, dict)])
+            if desc:
+                fields["description_clean"] = make_field(
+                    desc, "ai_derived", "rule-template", 0.6,
+                    original_text="")
+        for key in ("features", "amenities", "nearby", "extra_specs",
+                    "previous_branding", "conflicts"):
+            setattr(prop, key, update[key])
+        prop.fields = fields
+        if not prop.source_url and update.get("source_url"):
+            prop.source_url = update["source_url"]
+        warnings = list(update["warnings"])
+        merge_report = dict(merged["merge_report"])
+        merge_report["methods"] = merged["methods"]
+        merge_report["method"] = sm.normalize_method(method)
+        if _blocking_conflicts(prop):
+            prop.status = "review"
+        prop.extracted_at = datetime.now(timezone.utc)
+        _invalidate_rendered(db, property_id=prop.id)
+        db.flush(); db.commit()
+    else:
+        if "description_clean" not in fields:
+            desc = generate_description(fields, features + amenities)
+            if desc:
+                fields["description_clean"] = make_field(
+                    desc, "ai_derived", "rule-template", 0.6,
+                    original_text="")
+        prop = models.Property(
+            org_id=user.org_id,
+            source_url=source_url or result.get("source_url"),
+            fields=fields,
+            features=_field_dicts(features, source_label,
+                                  source_url or ""),
+            amenities=_field_dicts(amenities, source_label,
+                                   source_url or ""),
+            nearby=_field_dicts(nearby, source_label, source_url or ""),
+            extra_specs=result.get("extra_specs") or [],
+            extraction=result.get("extraction") or {},
+            previous_branding=result.get("previous_branding") or {},
+            warnings=warnings, conflicts=result.get("conflicts") or [],
+            completeness=result.get("completeness")
+            if result.get("completeness") is not None
+            else calc_completeness(
+                fields, conflicts=result.get("conflicts"),
+                photos_count=len(result.get("images") or [])))
+        db.add(prop); db.flush(); db.commit()
     # Embedded photos from a saved .mhtml / capture (already on the
     # user's disk): filtered by actual dimensions, exact + near-
     # duplicate dedupe, largest first (so the main photo is the
@@ -1271,11 +1556,35 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
     embedded_kept, embedded_stats = _filter_embedded_photos(
         result.get("embedded_images") or [])
     warnings += _embedded_filter_warnings(embedded_stats)
-    seen_hashes = set(embedded_stats["digests"])
-    existing_phashes = list(embedded_stats["phashes"])
+    # Photos already on the property (merge): a re-sent capture must
+    # not duplicate them, by exact hash or near-duplicate phash.
+    _prior_hashes = {im.content_hash for im in existing_images
+                     if im.content_hash}
+    _prior_phashes = [im.phash for im in existing_images if im.phash]
+    _prior_urls = {str(im.source_url).strip().rstrip("/").lower()
+                   for im in existing_images if im.source_url}
+    seen_hashes = set(embedded_stats["digests"]) | _prior_hashes
+    existing_phashes = list(embedded_stats["phashes"]) + _prior_phashes
+    _photos_added = _photos_duplicate = 0
+    _photo_total = len(embedded_kept) + len(
+        list(result.get("images") or [])[:60])
+    _photo_done = [0]
+    def _photo_tick():
+        _photo_done[0] += 1
+        if progress_cb:
+            progress_cb(min(_photo_done[0], _photo_total),
+                        max(_photo_total, 1))
     for data in embedded_kept:
+        _photo_tick()
+        if hashlib.sha256(data).hexdigest() in _prior_hashes:
+            _photos_duplicate += 1
+            continue
         try:
-            add_image_bytes(db, user, prop, data, source="upload")
+            _im = add_image_bytes(db, user, prop, data, source="upload")
+            if getattr(_im, "_dedupe_existing", False):
+                _photos_duplicate += 1
+            else:
+                _photos_added += 1
         except Exception:
             warnings.append("One embedded photo from the saved page could not be read.")
     # Download listing photos (public URLs found on the page) if enabled.
@@ -1284,12 +1593,16 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
     if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") == "1" and result.get("images"):
         added, failures, skipped_junk, attempted = 0, [], 0, 0
         for url in list(result["images"][:60]) + [u for u in (result.get("floor_plan_images") or []) if u not in result["images"]][:10]:
+            _photo_tick()
             if cancel_check and cancel_check():
                 raise InterruptedError("Cancelled by user.")
             try:
                 if extraction._is_junk_image_url(url):
                     skipped_junk += 1
                     continue  # map/icon/logo/avatar/ad/tiny — not a photo
+                if str(url).strip().rstrip("/").lower() in _prior_urls:
+                    _photos_duplicate += 1
+                    continue  # already saved on this property (merge)
                 attempted += 1
                 if extraction.policy_blocked(url):
                     if embedded_kept:
@@ -1356,15 +1669,20 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
                 if _w and (_w < 200 or _h < 200):
                     skipped_junk += 1
                     continue
-                if _hash and any(phash_distance(p, _hash) <= 5
-                                 for p in existing_phashes if p):
-                    continue  # near-duplicate of a photo already saved
                 seen_hashes.add(hashlib.sha256(data).hexdigest())
-                im = add_image_bytes(db, user, prop, data, source="url", source_url=current,
-                                caption="Floor plan" if url in (result.get("floor_plan_images") or []) else ""); db.commit()
+                _is_plan = url in (result.get("floor_plan_images") or [])
+                im = add_image_bytes(
+                    db, user, prop, data, source="url", source_url=current,
+                    caption="Floor plan" if _is_plan else "",
+                    room_label="floor_plan" if _is_plan else None,
+                    room_label_confidence=0.95 if _is_plan else None)
+                db.commit()
                 if getattr(im, "phash", ""):
                     existing_phashes.append(im.phash)
-                added += 1
+                if getattr(im, "_dedupe_existing", False):
+                    _photos_duplicate += 1
+                else:
+                    added += 1
             except InterruptedError:
                 raise
             except Exception as e:
@@ -1385,9 +1703,16 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
             warnings.append(
                 f"{len(failures)} photo(s) could not be downloaded "
                 f"({', '.join(sorted(set(failures)))}); upload your own photos if needed.")
-    prop.warnings = warnings
-    # Final extraction metadata with the real photo count.
-    meta = dict(result.get("extraction") or {})
+    prop.warnings = list(dict.fromkeys(warnings))
+    warnings = prop.warnings
+    # Final extraction metadata with the real photo count. On a merge
+    # the earlier sources' metadata (site/methods) is kept and the new
+    # method appended — the record shows every source that fed it.
+    meta = dict(prop.extraction or {}) if merge_report is not None else {}
+    meta.update(result.get("extraction") or {}) \
+        if merge_report is None else None
+    if merge_report is not None:
+        meta["methods"] = merge_report["methods"]
     if not meta:
         site, adapter, _ = extraction.site_for_url(prop.source_url or "")
         meta = extraction.extraction_metadata(
@@ -1396,30 +1721,173 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
     photo_count = db.scalar(select(func.count(models.PropertyImage.id)).where(
         models.PropertyImage.property_id == prop.id)) or 0
     if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") != "1" \
-            and result.get("images") and not embedded_kept:
+            and result.get("images") and not embedded_kept \
+            and not photo_count:
         warnings.append("Photos were found but photo download is turned off on this "
                         "server; upload your own photos.")
         prop.warnings = warnings
+    # Honest completeness with the real saved-photo state: missing
+    # core fields, conflicts, no photos, or failed photos can never
+    # read as 100% / "successful".
+    _photos_failed = any(
+        re.search(r"could not (collect|be downloaded)|photo download is "
+                  r"turned off", str(w)) for w in warnings)
+    prop.completeness = calc_completeness(
+        fields, conflicts=prop.conflicts, photos_count=int(photo_count),
+        photos_failed=_photos_failed)
+    if meta.get("status") == "successful" and (
+            not photo_count or _photos_failed or prop.conflicts):
+        meta["status"] = "manual_review" if prop.conflicts else "partial"
+        meta.setdefault("fallbacks", ["one_click_capture", "paste_text",
+                                      "upload_html", "screenshot", "manual"])
     meta.update({"method": method, "photos_count": int(photo_count),
+                 "completeness": prop.completeness,
                  "missing": missing_fields(fields), "conflicts": prop.conflicts,
                  "fields_count": extraction.extraction_metadata(fields=fields)["fields_count"]})
+    if merge_report is not None:
+        meta["methods"] = merge_report["methods"]
+        # Real photo outcome of this merge (embedded + downloaded),
+        # not just the URL-level dedupe estimate from source_merge.
+        merge_report["added_images"] = _photos_added + (
+            added if "added" in locals() else 0)
+        merge_report["duplicate_images"] = (
+            merge_report.get("duplicate_images", 0) + _photos_duplicate)
+        merge_report["missing"] = meta["missing"]
+        merge_report["conflicts"] = prop.conflicts or []
+        merge_report["photos_count"] = int(photo_count)
+        prop._merge_report = merge_report
     prop.extraction = meta
+    _arrange_photos(db, prop)
     db.commit()
     return prop
 
 
+def _image_file_paths(im):
+    return [rp for rp in (im.file_path, im.original_path, im.thumb_path,
+            im.cleaned_path, im.cleaned_thumb_path,
+            getattr(im, "replacement_path", None),
+            getattr(im, "replacement_thumb_path", None),
+            getattr(im, "enhanced_path", None),
+            getattr(im, "enhanced_thumb_path", None)) if rp]
+
+
+def _unlink_image_files(user, paths):
+    for rp in paths:
+        try: abs_path(rp, user.org_id).unlink(missing_ok=True)
+        except Exception: pass
+
+
+def _ensure_blur(db, user, im):
+    """Legacy rows have blur_score 0; measure once from the file.
+    Also caches the mean colour used by the dedupe colour guard."""
+    if not getattr(im, "blur_score", 0) or not getattr(im, "_mean_color", None):
+        try:
+            from PIL import Image as _PILImage
+            with _PILImage.open(abs_path(im.file_path, user.org_id)) as _img:
+                _rgb = _img.convert("RGB")
+                if not getattr(im, "blur_score", 0):
+                    im.blur_score = blur_score(_rgb)
+                im._mean_color = list(_rgb.resize((1, 1)).getpixel((0, 0)))
+        except Exception:
+            pass
+    return im.blur_score or 0.0
+
+
+def _refresh_cover_score(im):
+    _cs = photo_mod.cover_score(im)
+    im.cover_score = _cs if math.isfinite(_cs) else -999.0
+    return im.cover_score
+
+
+def _arrange_photos(db, prop, user=None, force_order=False):
+    """Cover choice + label-rank order for one property.
+
+    A user-chosen main photo (is_main_user_set) and a manual drag order
+    (manual_photo_order) are never overridden; force_order is the
+    explicit "Arrange automatically" action, which clears the manual
+    flag. Returns the ordered image rows."""
+    rows = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == prop.id)
+        .order_by(models.PropertyImage.sort_order)).all()
+    if not rows:
+        return rows
+    for im in rows:
+        if user is not None:
+            _ensure_blur(db, user, im)
+        if not photo_mod.normalize_room_label(getattr(im, "room_label", "")):
+            im.room_label = "other"
+        _refresh_cover_score(im)
+    user_main = next((im for im in rows
+                      if im.is_main and getattr(im, "is_main_user_set", False)
+                      and im.included), None)
+    cover = user_main or photo_mod.choose_cover(rows)
+    if cover is not None:
+        for im in rows:
+            im.is_main = (im.id == cover.id)
+    if force_order:
+        prop.manual_photo_order = False
+    if force_order or not getattr(prop, "manual_photo_order", False):
+        ordered = photo_mod.auto_order(
+            rows, cover_id=cover.id if cover else None)
+        for idx, im in enumerate(ordered):
+            im.sort_order = idx
+        rows = ordered
+    db.flush()
+    return rows
+
+
+def _transfer_photo_meta(winner, loser):
+    """Dedupe: the sharpest copy keeps the loser's caption/label/main/
+    order/included. Rights are NOT transferred — they stay with the
+    kept copy's own source (a screenshot crop stays rights=unknown)."""
+    if not (winner.caption or "").strip() and (loser.caption or "").strip():
+        winner.caption = loser.caption
+    loser_label = photo_mod.normalize_room_label(
+        getattr(loser, "room_label", "")) or "other"
+    winner_label = photo_mod.normalize_room_label(
+        getattr(winner, "room_label", "")) or "other"
+    if loser_label != "other" and (
+            winner_label == "other"
+            or getattr(loser, "room_label_user_set", False)):
+        winner.room_label = loser_label
+        winner.room_label_confidence = \
+            getattr(loser, "room_label_confidence", 0.0) or 0.0
+        winner.room_label_user_set = bool(
+            getattr(loser, "room_label_user_set", False)
+            or getattr(winner, "room_label_user_set", False))
+    if loser.is_main:
+        winner.is_main = True
+        winner.is_main_user_set = bool(
+            getattr(loser, "is_main_user_set", False)
+            or getattr(winner, "is_main_user_set", False))
+    winner.sort_order = min(winner.sort_order or 0, loser.sort_order or 0)
+    winner.included = bool(winner.included and loser.included) \
+        if loser.included is False else winner.included
+    _refresh_cover_score(winner)
+
+
 def add_image_bytes(db, user, prop, data: bytes, source="upload", source_url=None,
-                    caption="", rights_status=None):
+                    caption="", rights_status=None, room_label=None,
+                    room_label_confidence=None, source_bbox=None,
+                    detection_confidence=0.0):
+    """Save one photo, deduping near-duplicates by phash cluster.
+
+    If a near-duplicate already exists, the sharpest copy (blur score
+    + area) is kept and the other removed, transferring caption, room
+    label, main flag, order and included state. The returned row has
+    ``_dedupe_existing=True`` when the pre-existing copy won."""
     dest = org_dir(user.org_id) / "images" / prop.id
     stem = secrets.token_hex(8)
     result = process_image(data, dest, stem)
     warnings = list(result["warnings"])
     existing = db.scalars(select(models.PropertyImage).where(
         models.PropertyImage.property_id == prop.id)).all()
-    for ex in existing:
-        if ex.phash and phash_distance(ex.phash, result["phash"]) <= 5:
-            warnings.append("Looks like a duplicate of another photo in this property.")
-            break
+    label = photo_mod.normalize_room_label(room_label or "")
+    if label is None:
+        label, label_conf = photo_mod.classify_room_label(caption)
+    else:
+        label_conf = room_label_confidence if room_label_confidence is not None \
+            else 0.9
     wms = wm_settings(db, user.org_id)
     rights = wm.normalize_rights(rights_status) if rights_status else "unknown"
     im = models.PropertyImage(org_id=user.org_id, property_id=prop.id,
@@ -1430,6 +1898,10 @@ def add_image_bytes(db, user, prop, data: bytes, source="upload", source_url=Non
         sort_order=(max((ex.sort_order or 0) for ex in existing) + 1) if existing else 0,
         warnings=warnings,
         phash=result["phash"], source=source, source_url=source_url,
+        label=label, room_label=label, room_label_confidence=float(label_conf),
+        blur_score=float(result.get("blur_score") or 0.0),
+        source_bbox=source_bbox or {},
+        detection_confidence=float(detection_confidence or 0.0),
         content_hash=wm.content_hash_of(data),
         source_site=wm.source_site_of(source_url or getattr(prop, "source_url", None)),
         rights_status=rights,
@@ -1437,12 +1909,57 @@ def add_image_bytes(db, user, prop, data: bytes, source="upload", source_url=Non
         rights_confirmed_by=(user.id if rights in wm.ALLOWED_RIGHTS else None),
         auto_clean=bool(wms.get("auto_clean", True)),
         clean_status="none")
-    db.add(im); db.flush()
+    _refresh_cover_score(im)
+    im._mean_color = result.get("mean_color")
+    dupes = [ex for ex in existing if ex.phash
+             and phash_distance(ex.phash, result["phash"]) <= 5]
+    handled = False
+    if dupes:
+        for ex in dupes:
+            _ensure_blur(db, user, ex)
+        kept, dropped = photo_mod.dedupe_clusters(dupes + [im])
+        # The colour guard may separate the new copy into its own
+        # cluster (same phash, different photo): then it is no dupe.
+        if im in dropped:
+            winner = next(k for k in kept
+                          if phash_distance(k.phash, im.phash) <= 5)
+            for loser in dropped:
+                if loser is not winner:
+                    _transfer_photo_meta(winner, loser)
+            # Existing copy is sharper: discard the new files, keep it.
+            _unlink_image_files(user, _image_file_paths(im))
+            _note = ("Duplicate photo removed — the sharpest copy "
+                     "was kept.")
+            if _note not in (winner.warnings or []):
+                winner.warnings = list(winner.warnings or []) + [_note]
+            winner._dedupe_existing = True
+            db.flush()
+            return winner
+        existing_dropped = [d for d in dropped if d is not im]
+        if existing_dropped:
+            # New copy is sharper: remove the blurrier existing rows.
+            for loser in existing_dropped:
+                _transfer_photo_meta(im, loser)
+            loser_paths = []
+            for loser in existing_dropped:
+                loser_paths += _image_file_paths(loser)
+                db.delete(loser)
+            _note = ("Duplicate photo removed — the sharpest copy "
+                     "was kept.")
+            if _note not in (im.warnings or []):
+                im.warnings = list(im.warnings or []) + [_note]
+            db.add(im); db.flush()
+            _unlink_image_files(user, loser_paths)
+            handled = True
+    if not handled:
+        db.add(im); db.flush()
+    im._dedupe_existing = False
     # Automatic watermark check/clean in the background (rights-gated inside
     # the job: unknown rights -> detection + rights notice only).
     if im.auto_clean:
         wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
     return im
+
 
 
 def _empty_extraction_err(method, source_url=""):
@@ -1456,6 +1973,7 @@ def _empty_extraction_err(method, source_url=""):
 
 @app.post("/api/extract/url")
 def extract_url(body: ExtractUrlIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    _merge_target(db, user, body.merge_into_property_id)  # 404 if not ours
     try:
         normalized = extraction.normalize_url_syntax(body.url)
         if not extraction.policy_blocked(normalized):
@@ -1470,17 +1988,23 @@ def extract_url(body: ExtractUrlIn, db: Session = Depends(get_db), user=Depends(
     for existing in db.scalars(select(models.Job).where(
             models.Job.org_id == user.org_id, models.Job.kind == "extract",
             models.Job.status.in_(("queued", "running")))).all():
-        if (existing.payload or {}).get("url") == normalized:
+        if (existing.payload or {}).get("url") == normalized and \
+                (existing.payload or {}).get("merge_into_property_id") == \
+                body.merge_into_property_id:
             return {"job_id": existing.id}
     job = models.Job(org_id=user.org_id, user_id=user.id, kind="extract",
-                     payload={"url": normalized}, message="Queued")
+                     payload={"url": normalized,
+                              "merge_into_property_id":
+                                  body.merge_into_property_id},
+                     message="Searching… checking the site and whether "
+                             "direct reading is allowed…")
     db.add(job); audit(db, user, "extract_url", normalized); db.commit()
     return {"job_id": job.id}
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
-    return job_json(org_get(db, models.Job, job_id, user, "Job"))
+    return job_json(org_get(db, models.Job, job_id, user, "Job"), db)
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -1490,8 +2014,55 @@ def cancel_job(job_id: str, db: Session = Depends(get_db), user=Depends(current_
         job.cancel_requested = True
         if job.status == "queued":
             job.status = "cancelled"
+            job.message = "Cancelled"
+            _reset_clean_after_cancel(db, job)
+            _discard_job_input(job)
         db.commit()
-    return job_json(job)
+    return job_json(job, db)
+
+def _discard_job_input(job):
+    """Remove a background input job's stored payload files."""
+    rel_path = (job.payload or {}).get("input_file")
+    if not rel_path:
+        return
+    try:
+        path = abs_path(rel_path, job.org_id)
+        meta = {}
+        if path.exists():
+            try:
+                meta = json.loads(path.read_text())
+            except Exception:
+                meta = {}
+            path.unlink(missing_ok=True)
+        data_name = meta.get("data_file")
+        if data_name:
+            (path.parent / data_name).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+def _enqueue_input_job(db, user, method, payload, data_bytes=None):
+    """Queue paste/capture/screenshots/upload/screenshot work as a
+    background job with real progress + cancel. The (possibly large)
+    input lives in a file under the org's data dir, never in the job
+    row, and is deleted when the job ends."""
+    job_dir = org_dir(user.org_id) / "jobs"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(12)
+    payload = dict(payload)
+    if data_bytes is not None:
+        data_name = f"{token}.bin"
+        (job_dir / data_name).write_bytes(data_bytes)
+        payload["data_file"] = data_name
+    input_path = job_dir / f"{token}.json"
+    input_path.write_text(json.dumps(payload))
+    job = models.Job(org_id=user.org_id, user_id=user.id,
+                     kind="extract_input",
+                     payload={"method": method,
+                              "input_file": rel(input_path)},
+                     message="Queued")
+    db.add(job); db.commit()
+    return {"job_id": job.id, "status": job.status,
+            "queue_position": _queue_position(db, job)}
 
 
 def _result_from_text(content, source_url, method="paste_text"):
@@ -1522,8 +2093,16 @@ def _result_from_text(content, source_url, method="paste_text"):
     return result
 
 
-@app.post("/api/extract/paste")
-def extract_paste(body: PasteIn, db: Session = Depends(get_db), user=Depends(current_user)):
+def _paste_sync(db, user, body, stage_cb=None, cancel_check=None,
+                progress_cb=None):
+    # body: PasteIn or a plain dict (background job payload)
+    if isinstance(body, dict):
+        body = PasteIn(**body)
+    if cancel_check and cancel_check():
+        raise InterruptedError("Cancelled by user.")
+    if stage_cb:
+        stage_cb(20, "Reading your text…")
+    target = _merge_target(db, user, body.merge_into_property_id)
     if body.kind not in ("text", "html"):
         err(400, "Paste kind must be 'text' or 'html'.", "bad_kind",
             "Choose Paste text or Paste HTML and try again.")
@@ -1555,10 +2134,22 @@ def extract_paste(body: PasteIn, db: Session = Depends(get_db), user=Depends(cur
             extraction=extraction.error_metadata(
                 source_url or "", method, status="access_restricted",
                 error_code=e.code, error_message=str(e)))
-    prop = save_extracted(db, user, result, source_url, method=method)
+    if stage_cb:
+        stage_cb(55, "Saving property and photos…")
+    prop = save_extracted(db, user, result, source_url, method=method,
+                          merge_into=target, cancel_check=cancel_check,
+                          progress_cb=progress_cb)
     audit(db, user, "extract_paste", body.kind); db.commit()
     payload = property_json(db, prop)
     return {"property": payload, "extraction": payload["extraction"]}
+
+
+@app.post("/api/extract/paste")
+def extract_paste(body: PasteIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    if body.background:
+        _merge_target(db, user, body.merge_into_property_id)
+        return _enqueue_input_job(db, user, "paste", body.model_dump())
+    return _paste_sync(db, user, body)
 
 
 def _decode_upload(data: bytes) -> str:
@@ -1572,12 +2163,17 @@ def _decode_upload(data: bytes) -> str:
     return data.decode("utf-8", "replace")
 
 
-def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
+def _save_capture(db, user, data: dict, method="bookmarklet_capture", merge_into=None,
+                  stage_cb=None, cancel_check=None, progress_cb=None):
     """Shared capture import (bookmarklet JSON / uploaded capture file).
     Authenticated in-app only; no token ever lives on a third-party site."""
     # Uploaded capture JSON bypasses the CaptureIn schema, so types are
     # checked here: a dict/list in a string field used to 500 deep in
     # the extractor instead of returning a clean 400.
+    if cancel_check and cancel_check():
+        raise InterruptedError("Cancelled by user.")
+    if stage_cb:
+        stage_cb(20, "Reading the captured page…")
     if not isinstance(data, dict):
         err(400, "That capture file is not valid.", "bad_capture",
             "Upload the capture file the bookmarklet saved, or paste the listing text.")
@@ -1738,7 +2334,14 @@ def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
         conflicts=result.get("conflicts") or [])
     if data.get("captured_at"):
         result["extraction"]["captured_at"] = str(data["captured_at"])[:64]
-    prop = save_extracted(db, user, result, source_url, method=method)
+    if merge_into is None and data.get("merge_into_property_id"):
+        merge_into = _merge_target(db, user,
+                                   data.get("merge_into_property_id"))
+    if stage_cb:
+        stage_cb(55, "Saving property and photos…")
+    prop = save_extracted(db, user, result, source_url, method=method,
+                          merge_into=merge_into, cancel_check=cancel_check,
+                          progress_cb=progress_cb)
     audit(db, user, "extract_capture", source_url or ""); db.commit()
     payload = property_json(db, prop)
     return {"property": payload, "extraction": payload["extraction"]}
@@ -1746,6 +2349,9 @@ def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
 
 @app.post("/api/extract/capture")
 def extract_capture(body: CaptureIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    if body.background:
+        _merge_target(db, user, body.merge_into_property_id)
+        return _enqueue_input_job(db, user, "capture", body.model_dump())
     return _save_capture(db, user, body.model_dump(), method="bookmarklet_capture")
 
 def _is_image_upload(name: str, data: bytes) -> bool:
@@ -1755,27 +2361,129 @@ def _is_image_upload(name: str, data: bytes) -> bool:
         or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
 
 
-def _save_screenshot(db, user, data: bytes, ocr_text: str = "", source_url=None):
+def _screenshot_candidates(data, ocr_boxes=None):
+    try:
+        return photo_mod.detect_screenshot_photos(data, ocr_boxes=ocr_boxes)
+    except Exception:
+        return []
+
+
+def _empty_screenshot_result(source_url=""):
+    """Photo-only screenshot (e.g. a gallery): no details are invented,
+    the property starts empty for the user to fill in Check details."""
+    site, adapter, _ = extraction.site_for_url(source_url or "")
+    return {"fields": {}, "features": [], "amenities": [], "nearby": [],
+            "extra_specs": [], "conflicts": [], "images": [],
+            "embedded_images": [], "previous_branding": {},
+            "warnings": ["No listing words could be read from the "
+                         "screenshot(s), so no details were filled in — "
+                         "the photos found in them were added below. "
+                         "Please add the details by hand."],
+            "adapter": adapter, "completeness": 0.0,
+            "extraction": extraction.extraction_metadata(
+                site=site, adapter=adapter, method="screenshot_ocr",
+                fields={}, photos_count=0, conflicts=[])}
+
+
+def _save_screenshot_photos(db, user, prop, shots):
+    """Save reviewed/auto crops. shots: [{data, index, crops}] where each
+    crop is {bbox, confidence}. Rights stay unknown (rights gate: the
+    watermark check runs detection-only until rights are confirmed)."""
+    from PIL import Image as _PILImage
+    saved = duplicates = 0
+    for shot in shots:
+        data = shot["data"]
+        try:
+            with _PILImage.open(io.BytesIO(data)) as _img:
+                shot_w, shot_h = _img.size
+        except Exception:
+            continue
+        for crop in shot.get("crops") or []:
+            bbox = crop.get("bbox") or {}
+            try:
+                x, y = int(bbox["x"]), int(bbox["y"])
+                w, h = int(bbox["w"]), int(bbox["h"])
+            except Exception:
+                continue
+            x = max(0, min(x, shot_w - 1)); y = max(0, min(y, shot_h - 1))
+            w = min(w, shot_w - x); h = min(h, shot_h - y)
+            if w < 40 or h < 40:
+                continue
+            try:
+                blob = photo_mod.crop_screenshot(
+                    data, {"x": x, "y": y, "w": w, "h": h})
+                im = add_image_bytes(
+                    db, user, prop, blob, source="screenshot",
+                    rights_status="unknown",
+                    source_bbox={"screenshot_index": shot.get("index", 0),
+                                 "x": x, "y": y, "w": w, "h": h,
+                                 "screenshot_width": shot_w,
+                                 "screenshot_height": shot_h},
+                    detection_confidence=float(
+                        crop.get("confidence") or 0.0))
+            except Exception:
+                continue
+            if getattr(im, "_dedupe_existing", False):
+                duplicates += 1
+            else:
+                saved += 1
+    if saved or duplicates:
+        _arrange_photos(db, prop, user=user)
+        _invalidate_rendered(db, property_id=prop.id)
+    db.flush()
+    return saved, duplicates
+
+
+def _parse_json_form(raw, default, label):
+    if raw is None or raw == "":
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        err(400, f"{label} could not be read.", "validation",
+            "Try adding the screenshots again.")
+
+
+def _save_screenshot(db, user, data: bytes, ocr_text: str = "", source_url=None, merge_into=None,
+                     stage_cb=None, cancel_check=None, progress_cb=None):
     """Screenshot import: OCR text may come from the phone app's on-device
     reader; otherwise the server OCRs the image. Facts are parsed from the
     read text only, and every value is flagged for user checking."""
+    if cancel_check and cancel_check():
+        raise InterruptedError("Cancelled by user.")
+    if stage_cb:
+        stage_cb(20, "Reading the screenshot…")
+    crops = [c for c in _screenshot_candidates(data) if c["suggested"]]
     try:
         result = extraction.extract_from_screenshot(data, ocr_text or None, source_url or "")
     except extraction.FetchError as e:
-        err(422, str(e), e.code, e.fix,
-            extraction=extraction.error_metadata(
-                source_url or "", "screenshot_ocr", status=e.status,
-                error_code=e.code, error_message=str(e)))
-    prop = save_extracted(db, user, result, source_url, method="screenshot_ocr")
+        if not crops:
+            err(422, str(e), e.code, e.fix,
+                extraction=extraction.error_metadata(
+                    source_url or "", "screenshot_ocr", status=e.status,
+                    error_code=e.code, error_message=str(e)))
+        result = _empty_screenshot_result(source_url or "")
+    if stage_cb:
+        stage_cb(55, "Saving property and photos…")
+    prop = save_extracted(db, user, result, source_url, method="screenshot_ocr",
+                          merge_into=merge_into, cancel_check=cancel_check,
+                          progress_cb=progress_cb)
+    saved, duplicates = _save_screenshot_photos(
+        db, user, prop, [{"data": data, "index": 0, "crops": crops}])
     audit(db, user, "extract_screenshot", "device_ocr" if ocr_text else "server_ocr")
     db.commit()
     payload = property_json(db, prop)
-    return {"property": payload, "extraction": payload["extraction"]}
+    return {"property": payload, "extraction": payload["extraction"],
+            "screenshots": {"count": 1, "photos_found": len(crops),
+                            "photos_saved": saved,
+                            "photos_duplicate": duplicates}}
 
 
 @app.post("/api/extract/screenshot")
 async def extract_screenshot(file: UploadFile = File(...), ocr_text: str = Form(""),
                              source_url: str = Form(""),
+                             merge_into_property_id: str = Form(""),
+                             background: str = Form(""),
                              db: Session = Depends(get_db), user=Depends(current_user)):
     data = await _read_capped(file, config.MAX_IMAGE_BYTES)
     if len(data) > config.MAX_IMAGE_BYTES:
@@ -1792,23 +2500,31 @@ async def extract_screenshot(file: UploadFile = File(...), ocr_text: str = Form(
         err(413, "Screenshot text is too large.", "too_large", "Use a smaller screenshot.")
     if not _is_image_upload((file.filename or "").lower(), data):
         err(400, "That file is not a screenshot image.", "bad_image", "Upload a PNG or JPEG screenshot.")
-    return _save_screenshot(db, user, data, ocr_text, source)
+    target = _merge_target(db, user, merge_into_property_id or None)
+    if str(background).lower() in ("1", "true", "yes", "on"):
+        return _enqueue_input_job(
+            db, user, "screenshot",
+            {"ocr_text": ocr_text, "source_url": source,
+             "merge_into_property_id": merge_into_property_id or None},
+            data_bytes=data)
+    # Server OCR is heavy: never on the event loop.
+    return await _offload(_save_screenshot, db, user, data, ocr_text,
+                          source, target)
 
 
 
 MAX_SCREENSHOTS = 12
 
 
-@app.post("/api/extract/screenshots")
-def extract_screenshots(body: ScreenshotsIn, db: Session = Depends(get_db),
-                        user=Depends(current_user)):
-    """Several screenshots of one listing, read on the user's device.
-
-    Each screenshot's words are parsed separately and merged (first
-    non-empty field wins, longest description wins, conflicts flagged) —
-    see extraction.extract_from_screenshots. One property is saved and
-    the user lands on Check details to verify every value.
-    """
+def _screenshots_sync(db, user, body, stage_cb=None, cancel_check=None,
+                      progress_cb=None):
+    if isinstance(body, dict):
+        body = ScreenshotsIn(**body)
+    if cancel_check and cancel_check():
+        raise InterruptedError("Cancelled by user.")
+    if stage_cb:
+        stage_cb(20, "Reading the screenshot words…")
+    target = _merge_target(db, user, body.merge_into_property_id)
     texts = [t for t in (body.ocr_texts or []) if isinstance(t, str)]
     if len(texts) > MAX_SCREENSHOTS:
         err(413, f"Too many screenshots — add up to {MAX_SCREENSHOTS} at a time.",
@@ -1830,7 +2546,11 @@ def extract_screenshots(body: ScreenshotsIn, db: Session = Depends(get_db),
             extraction=extraction.error_metadata(
                 source or "", "screenshot_ocr", status=e.status,
                 error_code=e.code, error_message=str(e)))
-    prop = save_extracted(db, user, result, source, method="screenshot_ocr")
+    if stage_cb:
+        stage_cb(55, "Saving property and photos…")
+    prop = save_extracted(db, user, result, source, method="screenshot_ocr",
+                          merge_into=target, cancel_check=cancel_check,
+                          progress_cb=progress_cb)
     used = len([t for t in texts if t.strip()])
     audit(db, user, "extract_screenshots", f"{used} screenshot(s)")
     db.commit()
@@ -1839,14 +2559,209 @@ def extract_screenshots(body: ScreenshotsIn, db: Session = Depends(get_db),
             "screenshots": {"count": len(texts), "used": used}}
 
 
-@app.post("/api/extract/upload-html")
-async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""),
-                         db: Session = Depends(get_db), user=Depends(current_user)):
-    data = await _read_capped(file, config.MAX_UPLOAD_BYTES)
-    if len(data) > config.MAX_UPLOAD_BYTES:
-        err(413, "File is too large.", "too_large",
-            f"Upload a saved listing page under {config.MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
-    name = (file.filename or "").lower()
+def _detect_screenshot_photos_sync(items, boxes_by_shot):
+    """Photo detection + thumbnails: heavy sync work, threadpool only."""
+    import base64 as _b64
+    out = []
+    for idx, (_filename, data) in enumerate(items):
+        from PIL import Image as _PILImage
+        try:
+            with _PILImage.open(io.BytesIO(data)) as _img:
+                width, height = _img.size
+        except Exception:
+            err(400, "That screenshot could not be read.", "bad_image",
+                "Upload PNG or JPEG screenshots.")
+        boxes = boxes_by_shot[idx] if idx < len(boxes_by_shot or []) else []
+        cands = []
+        for cand in _screenshot_candidates(data, boxes):
+            try:
+                thumb = photo_mod.crop_screenshot(data, cand["bbox"])
+                from PIL import Image as _Im
+                _t = _Im.open(io.BytesIO(thumb)).convert("RGB")
+                _t.thumbnail((360, 360))
+                _buf = io.BytesIO(); _t.save(_buf, "JPEG", quality=78)
+                thumb_url = ("data:image/jpeg;base64,"
+                             + _b64.b64encode(_buf.getvalue()).decode())
+            except Exception:
+                thumb_url = ""
+            cands.append({**cand, "thumb_data_url": thumb_url})
+        out.append({"index": idx, "width": width, "height": height,
+                    "candidates": cands})
+    return {"screenshots": out}
+
+
+
+@app.post("/api/extract/screenshot-photos/detect")
+async def detect_screenshot_photos(files: list[UploadFile] = File(...),
+                                   ocr_boxes: str = Form(""),
+                                   db: Session = Depends(get_db),
+                                   user=Depends(current_user)):
+    """Review step (stateless): find photo rectangles inside screenshots
+    so the user can keep/reject/adjust crops before anything is saved.
+    Returns candidates with thumbnails; nothing is stored."""
+    if not files or len(files) > MAX_SCREENSHOTS:
+        err(413, f"Add up to {MAX_SCREENSHOTS} screenshots at a time.",
+            "too_large", "Remove some screenshots and try again.")
+    boxes_by_shot = _parse_json_form(ocr_boxes, [], "Screenshot words")
+    items = []
+    for f in files:
+        data = await _read_capped(f, config.MAX_IMAGE_BYTES)
+        if not _is_image_upload((f.filename or "").lower(), data):
+            err(400, "That file is not a screenshot image.", "bad_image",
+                "Upload PNG or JPEG screenshots.")
+        items.append((f.filename or "", data))
+    return await _offload(_detect_screenshot_photos_sync, items,
+                          boxes_by_shot)
+
+
+
+def _screenshots_upload_sync(db, user, items, texts, boxes_by_shot,
+                             crops_in, auto_indexes, source, target):
+    """Crop resolution + parse + save: heavy sync work, threadpool only."""
+    shots = [{"data": data, "index": idx, "crops": []}
+             for idx, (_filename, data) in enumerate(items)]
+    if crops_in is None:
+        for shot in shots:
+            boxes = boxes_by_shot[shot["index"]] \
+                if shot["index"] < len(boxes_by_shot or []) else []
+            shot["crops"] = [c for c in _screenshot_candidates(
+                shot["data"], boxes) if c["suggested"]]
+    else:
+        if not isinstance(crops_in, list) or len(crops_in) > 60:
+            err(400, "Photo choices could not be read.", "validation",
+                "Try adding the screenshots again.")
+        for crop in crops_in:
+            if not isinstance(crop, dict):
+                continue
+            idx = crop.get("screenshot_index", 0)
+            if isinstance(idx, int) and 0 <= idx < len(shots):
+                shots[idx]["crops"].append(crop)
+        # Screenshots whose review detection failed on the device still
+        # get server-side auto-detection, without undoing the user's
+        # keep/reject choices on the others.
+        for idx in auto_indexes:
+            if isinstance(idx, int) and 0 <= idx < len(shots):
+                boxes = boxes_by_shot[idx] \
+                    if idx < len(boxes_by_shot or []) else []
+                shots[idx]["crops"] = [c for c in _screenshot_candidates(
+                    shots[idx]["data"], boxes) if c["suggested"]]
+    photos_found = sum(len(s["crops"]) for s in shots)
+    result = None
+    if any(t.strip() for t in texts):
+        try:
+            result = extraction.extract_from_screenshots(texts, source or "")
+        except extraction.FetchError as e:
+            if not photos_found:
+                err(422, str(e), e.code, e.fix,
+                    extraction=extraction.error_metadata(
+                        source or "", "screenshot_ocr", status=e.status,
+                        error_code=e.code, error_message=str(e)))
+    if result is None:
+        if not photos_found:
+            err(422, "No words or photos could be found in those screenshots.",
+                "ocr_empty",
+                "Try clearer screenshots of the listing, or paste the text.",
+                extraction=extraction.error_metadata(
+                    source or "", "screenshot_ocr", status="failed",
+                    error_code="ocr_empty",
+                    error_message="No words or photos in screenshots."))
+        result = _empty_screenshot_result(source or "")
+    prop = save_extracted(db, user, result, source, method="screenshot_ocr",
+                          merge_into=target)
+    saved, duplicates = _save_screenshot_photos(db, user, prop, shots)
+    used = len([t for t in texts if t.strip()])
+    audit(db, user, "extract_screenshots_upload",
+          f"{len(shots)} screenshot(s), {saved} photo(s)")
+    db.commit()
+    payload = property_json(db, prop)
+    return {"property": payload, "extraction": payload["extraction"],
+            "screenshots": {"count": len(shots), "used": used,
+                            "photos_found": photos_found,
+                            "photos_saved": saved,
+                            "photos_duplicate": duplicates}}
+
+
+
+@app.post("/api/extract/screenshots-upload")
+async def extract_screenshots_upload(
+        files: list[UploadFile] = File(...),
+        ocr_texts: str = Form("[]"), ocr_boxes: str = Form(""),
+        accepted_crops: str = Form(""), auto_photo_indexes: str = Form(""),
+        source_url: str = Form(""), merge_into_property_id: str = Form(""),
+        db: Session = Depends(get_db), user=Depends(current_user)):
+    """Screenshots with their image files: OCR words (read on-device)
+    plus the photos inside the screenshots.
+
+    ``accepted_crops`` is the review-grid result: a JSON list of
+    {screenshot_index, bbox, confidence} the user kept (possibly
+    adjusted). When omitted, suggested detections are saved. An empty
+    list means the user rejected every photo. A gallery screenshot
+    with no readable words still contributes its photos; no listing
+    details are ever invented for it."""
+    target = _merge_target(db, user, merge_into_property_id or None)
+    if not files or len(files) > MAX_SCREENSHOTS:
+        err(413, f"Too many screenshots — add up to {MAX_SCREENSHOTS} at a time.",
+            "too_large", "Remove some screenshots and try again.")
+    texts = _parse_json_form(ocr_texts, [], "Screenshot words")
+    if not isinstance(texts, list) or \
+            any(not isinstance(t, str) for t in texts):
+        err(400, "Screenshot words could not be read.", "validation",
+            "Try adding the screenshots again.")
+    if any(len(t) > 200000 for t in texts) or \
+            sum(len(t) for t in texts) > 1000000:
+        err(413, "Screenshot text is too large.", "too_large",
+            "Use fewer or smaller screenshots.")
+    boxes_by_shot = _parse_json_form(ocr_boxes, [], "Screenshot words")
+    crops_in = _parse_json_form(accepted_crops, None, "Photo choices")
+    auto_indexes = _parse_json_form(auto_photo_indexes, [], "Photo choices")
+    if not isinstance(auto_indexes, list):
+        auto_indexes = []
+    try:
+        source = extraction.validate_source_url(source_url)
+    except extraction.SSRFError as e:
+        err(400, str(e), "invalid_url", "Remove or correct the source link.",
+            extraction=extraction.error_metadata(
+                source_url or "", "screenshot_ocr", status="invalid_url",
+                error_code="invalid_url", error_message=str(e)))
+    items = []
+    for f in files:
+        data = await _read_capped(f, config.MAX_IMAGE_BYTES)
+        if not _is_image_upload((f.filename or "").lower(), data):
+            err(400, "That file is not a screenshot image.", "bad_image",
+                "Upload PNG or JPEG screenshots.")
+        items.append((f.filename or "", data))
+    return await _offload(_screenshots_upload_sync, db, user, items,
+                          texts, boxes_by_shot, crops_in, auto_indexes,
+                          source, target)
+
+
+
+@app.post("/api/extract/screenshots")
+def extract_screenshots(body: ScreenshotsIn, db: Session = Depends(get_db),
+                        user=Depends(current_user)):
+    """Several screenshots of one listing, read on the user's device.
+
+    Each screenshot's words are parsed separately and merged (first
+    non-empty field wins, longest description wins, conflicts flagged) —
+    see extraction.extract_from_screenshots. One property is saved and
+    the user lands on Check details to verify every value.
+    """
+    if body.background:
+        _merge_target(db, user, body.merge_into_property_id)
+        return _enqueue_input_job(db, user, "screenshots",
+                                  body.model_dump())
+    return _screenshots_sync(db, user, body)
+
+
+def _upload_sync(db, user, filename, data, source_url="",
+                 merge_into_property_id=None, stage_cb=None,
+                 cancel_check=None, progress_cb=None):
+    if cancel_check and cancel_check():
+        raise InterruptedError("Cancelled by user.")
+    if stage_cb:
+        stage_cb(20, "Reading the saved page…")
+    target = _merge_target(db, user, merge_into_property_id or None)
+    name = (filename or "").lower()
     try:
         source = extraction.validate_source_url(source_url)
     except extraction.SSRFError as e:
@@ -1856,7 +2771,10 @@ async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""
                 error_code="invalid_url", error_message=str(e)))
     # A screenshot dropped in the upload box is read by OCR, not rejected.
     if _is_image_upload(name, data):
-        return _save_screenshot(db, user, data, "", source)
+        return _save_screenshot(db, user, data, "", source,
+                                merge_into=target, stage_cb=stage_cb,
+                                cancel_check=cancel_check,
+                                progress_cb=progress_cb)
     # Capture JSON file (bookmarklet download) via the same upload box.
     if name.endswith(".json") or data.lstrip()[:1] == b"{":
         try:
@@ -1867,7 +2785,11 @@ async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""
                 k in capture for k in ("source_url", "html", "text", "image_urls", "title")):
             if source and not capture.get("source_url"):
                 capture["source_url"] = source
-            return _save_capture(db, user, capture, method="bookmarklet_capture")
+            return _save_capture(db, user, capture,
+                                 method="bookmarklet_capture",
+                                 merge_into=target, stage_cb=stage_cb,
+                                 cancel_check=cancel_check,
+                                 progress_cb=progress_cb)
         if name.endswith(".json"):
             err(400, "That JSON file is not a listing capture.", "bad_file",
                 "Upload the capture file downloaded by the bookmarklet, or a saved listing page.")
@@ -1900,14 +2822,42 @@ async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""
     if result["extraction"]["fields_count"] == 0 and not result["images"] \
             and not embedded_images:
         _empty_extraction_err("upload_html", source or "")
-    prop = save_extracted(db, user, result, source, method="upload_html")
+    if stage_cb:
+        stage_cb(55, "Saving property and photos…")
+    prop = save_extracted(db, user, result, source, method="upload_html",
+                          merge_into=target, cancel_check=cancel_check,
+                          progress_cb=progress_cb)
     audit(db, user, "extract_upload", name); db.commit()
     payload = property_json(db, prop)
     return {"property": payload, "extraction": payload["extraction"]}
 
 
+@app.post("/api/extract/upload-html")
+async def extract_upload(file: UploadFile = File(...), source_url: str = Form(""),
+                         merge_into_property_id: str = Form(""),
+                         background: str = Form(""),
+                         db: Session = Depends(get_db), user=Depends(current_user)):
+    _merge_target(db, user, merge_into_property_id or None)
+    data = await _read_capped(file, config.MAX_UPLOAD_BYTES)
+    if len(data) > config.MAX_UPLOAD_BYTES:
+        err(413, "File is too large.", "too_large",
+            f"Upload a saved listing page under {config.MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    if str(background).lower() in ("1", "true", "yes", "on"):
+        return _enqueue_input_job(
+            db, user, "upload",
+            {"filename": file.filename or "", "source_url": source_url,
+             "merge_into_property_id": merge_into_property_id or None},
+            data_bytes=data)
+    # Parsing a saved page (and OCR for a dropped screenshot) is heavy:
+    # threadpool, never the event loop.
+    return await _offload(_upload_sync, db, user, file.filename or "",
+                          data, source_url,
+                          merge_into_property_id or None)
+
+
 @app.post("/api/extract/manual")
 def extract_manual(body: ManualIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    target = _merge_target(db, user, body.merge_into_property_id)
     unknown = [k for k in (body.fields or {}) if k not in KNOWN_FIELDS]
     if unknown:
         err(400, f"Unknown field(s): {', '.join(sorted(unknown))}.", "unknown_field",
@@ -1921,7 +2871,7 @@ def extract_manual(body: ManualIn, db: Session = Depends(get_db), user=Depends(c
             v = _coerce_numeric(k, v)
         v = _validate_field_value(k, v)
         fields[k] = make_field(v, "manual", "", 1.0, verified=True)
-    if "title" not in fields:
+    if "title" not in fields and target is None:
         err(400, "Title must be at least 3 letters.", "validation",
             "Write a title of at least 3 letters.")
     if not fields:
@@ -1944,8 +2894,11 @@ def extract_manual(body: ManualIn, db: Session = Depends(get_db), user=Depends(c
               "previous_branding": {}, "adapter": "manual",
               "extraction": extraction.extraction_metadata(
                   site="manual", adapter="manual", method="manual", fields=fields)}
-    prop = save_extracted(db, user, result, None, method="manual")
-    prop.status = "ready"; db.commit()
+    prop = save_extracted(db, user, result, None, method="manual",
+                          merge_into=target)
+    if target is None:
+        prop.status = "ready"
+    db.commit()
     audit(db, user, "extract_manual", ""); db.commit()
     payload = property_json(db, prop)
     return {"property": payload, "extraction": payload["extraction"]}
@@ -1990,7 +2943,7 @@ def patch_property(property_id: str, body: PropertyPatchIn, db: Session = Depend
             # would bloat the JSON and a stale original_text must not
             # survive a value change it no longer describes.
             clean = {}
-            for pk in ("value", "unit", "source", "source_ref",
+            for pk in ("value", "unit", "source", "source_ref", "method",
                        "confidence", "verified_by_user", "original_text"):
                 if pk not in v:
                     continue
@@ -2002,11 +2955,26 @@ def patch_property(property_id: str, body: PropertyPatchIn, db: Session = Depend
                         continue
                 elif pk == "verified_by_user":
                     pv = bool(pv)
-                elif pk in ("unit", "source", "source_ref", "original_text"):
+                elif pk in ("unit", "source", "source_ref", "method",
+                            "original_text"):
                     pv = str(pv)[:2000] if pv is not None else None
                 clean[pk] = pv
+            # Per-field conflict alternatives (source_merge shape):
+            # keep a validated list when sent; a verified pick with
+            # no alternatives sent clears them (user has chosen).
+            if isinstance(v.get("conflicts"), list):
+                clean["conflicts"] = [
+                    {kk: (str(vv)[:2000] if isinstance(vv, str) else vv)
+                     for kk, vv in c.items()
+                     if kk in ("value", "unit", "source", "source_ref",
+                               "method", "confidence",
+                               "verified_by_user", "original_text")}
+                    for c in v["conflicts"][:20] if isinstance(c, dict)
+                    and c.get("value") not in (None, "")]
             old = fields.get(k, {}) if isinstance(fields.get(k), dict) else {}
             fields[k] = {**old, **clean}
+            if clean.get("verified_by_user") and "conflicts" not in clean:
+                fields[k].pop("conflicts", None)
             if "value" in clean and "original_text" not in clean:
                 fields[k].pop("original_text", None)
             if "value" in clean and clean.get("verified_by_user") is None:
@@ -2044,7 +3012,10 @@ def patch_property(property_id: str, body: PropertyPatchIn, db: Session = Depend
             err(400, "Status must be 'review' or 'ready'.", "validation",
                 "Choose a valid property status.")
         p.status = body.status
-    p.completeness = calc_completeness(fields)
+    _photo_count = db.scalar(select(func.count(models.PropertyImage.id)).where(
+        models.PropertyImage.property_id == p.id)) or 0
+    p.completeness = calc_completeness(
+        fields, conflicts=p.conflicts, photos_count=int(_photo_count))
     _clear_rendered(db, [b.id for b in db.scalars(select(models.Brochure).where(
         models.Brochure.property_id == p.id)).all()])
     db.commit(); return property_json(db, p)
@@ -2081,37 +3052,57 @@ def attest(property_id: str, body: AttestIn, db: Session = Depends(get_db), user
     return {"message": "Authorization recorded."}
 
 # ---------- images ----------
-@app.post("/api/properties/{property_id}/images")
-async def upload_images(property_id: str, files: list[UploadFile] = File(...),
-                        rights_status: str = Form(""),
-                        db: Session = Depends(get_db), user=Depends(current_user)):
+def _upload_images_sync(db, user, property_id, items, rights_status,
+                        errors):
+    """items: [(filename, bytes)] already read; errors: pre-read errors.
+    Image processing + auto-clean enqueue is heavy sync work."""
     p = org_get(db, models.Property, property_id, user, "Property")
-    out, errors = [], []
-    if not files:
-        err(400, "No photos were selected.", "bad_image",
-            "Choose at least one JPEG, PNG or WebP photo.")
-    if len(files) > 30:
-        errors.append({"file": f"{len(files) - 30} more photo(s)",
-                       "error": "Only the first 30 photos are added at a time; "
-                                "upload the rest separately."})
-    for f in files[:30]:
-        try:
-            data = await _read_capped(f, config.MAX_IMAGE_BYTES)
-        except ApiError as e:
-            errors.append({"file": f.filename, "error": e.detail})
-            continue
+    out, duplicates = [], 0
+    for filename, data in items:
         try:
             im = add_image_bytes(db, user, p, data, source="upload",
                                  rights_status=rights_status or None)
-            out.append(image_json(im))
+            if getattr(im, "_dedupe_existing", False):
+                duplicates += 1
+            if all(o["id"] != im.id for o in out):
+                out.append(image_json(im))
         except ValueError as e:
-            errors.append({"file": f.filename, "error": str(e)})
+            errors.append({"file": filename, "error": str(e)})
     if out:
+        _arrange_photos(db, p, user=user)
+        # Re-read so cover/order/dedupe results are what the UI shows.
+        _by_id = {i.id: i for i in db.scalars(select(models.PropertyImage)
+                   .where(models.PropertyImage.property_id == p.id)).all()}
+        out = [image_json(_by_id[o["id"]]) if o["id"] in _by_id else o
+               for o in out]
         _invalidate_rendered(db, property_id=p.id)
     db.commit()
     if not out and errors:
         err(400, errors[0]["error"], "bad_image", "Upload JPEG, PNG or WebP photos under the size limit.")
-    return {"images": out, "errors": errors}
+    return {"images": out, "errors": errors, "duplicates": duplicates}
+
+@app.post("/api/properties/{property_id}/images")
+async def upload_images(property_id: str, files: list[UploadFile] = File(...),
+                        rights_status: str = Form(""),
+                        db: Session = Depends(get_db), user=Depends(current_user)):
+    org_get(db, models.Property, property_id, user, "Property")
+    if not files:
+        err(400, "No photos were selected.", "bad_image",
+            "Choose at least one JPEG, PNG or WebP photo.")
+    errors = []
+    if len(files) > 30:
+        errors.append({"file": f"{len(files) - 30} more photo(s)",
+                       "error": "Only the first 30 photos are added at a time; "
+                                "upload the rest separately."})
+    items = []
+    for f in files[:30]:
+        try:
+            items.append((f.filename,
+                          await _read_capped(f, config.MAX_IMAGE_BYTES)))
+        except ApiError as e:
+            errors.append({"file": f.filename, "error": e.detail})
+    return await _offload(_upload_images_sync, db, user, property_id,
+                          items, rights_status, errors)
 
 @app.get("/api/properties/{property_id}/images")
 def list_images(property_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2123,15 +3114,42 @@ def list_images(property_id: str, db: Session = Depends(get_db), user=Depends(cu
 @app.patch("/api/images/{image_id}")
 def patch_image(image_id: str, body: ImagePatchIn, db: Session = Depends(get_db), user=Depends(current_user)):
     im = org_get(db, models.PropertyImage, image_id, user, "Image")
-    if body.caption is not None: im.caption = body.caption
+    _label_in = body.label if body.label is not None else body.room_label
+    if _label_in is not None:
+        if _label_in.strip() == "":
+            im.label = ""; im.room_label = "other"
+            im.room_label_confidence = 0.0; im.room_label_user_set = False
+        else:
+            try:
+                _label = validate_photo_label(_label_in)
+            except ValueError as e:
+                err(400, str(e), "bad_room_label",
+                    "Choose a room label from the list.")
+            im.label = _label; im.room_label = _label
+            im.room_label_confidence = 1.0; im.room_label_user_set = True
+            audit(db, user, "image_room_label", f"image={im.id} label={_label}")
+    if body.caption is not None:
+        im.caption = body.caption
+        if not getattr(im, "room_label_user_set", False) and _label_in is None:
+            im.room_label, im.room_label_confidence = \
+                photo_mod.classify_room_label(body.caption)
+            im.label = im.room_label
     if body.included is not None: im.included = body.included
-    if body.sort_order is not None: im.sort_order = body.sort_order
+    if body.sort_order is not None:
+        im.sort_order = body.sort_order
+        _prop = db.get(models.Property, im.property_id)
+        if _prop is not None:
+            _prop.manual_photo_order = True
     if body.is_main:
         for other in db.scalars(select(models.PropertyImage).where(
                 models.PropertyImage.property_id == im.property_id)).all():
             other.is_main = (other.id == im.id)
+            if other.id != im.id:
+                other.is_main_user_set = False
+        im.is_main_user_set = True
     elif body.is_main is False:
         im.is_main = False
+        im.is_main_user_set = False
     rights_granted = False
     rights_revoked = False
     if body.rights_status is not None:
@@ -2201,6 +3219,24 @@ def patch_image(image_id: str, body: ImagePatchIn, db: Session = Depends(get_db)
             if im.clean_status == "flagged":
                 im.clean_status = "none"
         audit(db, user, "image_wm_class", f"image={im.id} class={verdict}")
+    _prop = db.get(models.Property, im.property_id)
+    if _prop is not None and (body.room_label is not None
+                              or body.caption is not None
+                              or body.included is not None):
+        # Re-score cover + label order; manual order/main are preserved
+        # inside _arrange_photos.
+        _arrange_photos(db, _prop, user=user)
+    # Cover invariant: exactly one main photo whenever photos exist;
+    # excluding/unsetting the cover promotes the next included photo.
+    _rows = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == im.property_id)
+        .order_by(models.PropertyImage.sort_order)).all()
+    if _rows and not any(r.is_main and r.included for r in _rows):
+        for r in _rows: r.is_main = False
+        _inc = [r for r in _rows if r.included]
+        if _inc:
+            _nxt = photo_mod.choose_cover(_inc) or _inc[0]
+            _nxt.is_main = True
     _invalidate_rendered(db, property_id=im.property_id)
     db.commit()
     if teach_own:
@@ -2236,8 +3272,135 @@ def patch_image(image_id: str, body: ImagePatchIn, db: Session = Depends(get_db)
         db.refresh(im)
     return image_json(im)
 
+
+# ---------- Agent B: photo labels, screenshot photos, brush clean ----------
+@app.get("/api/photo-labels")
+def photo_labels(user=Depends(current_user)):
+    return {"labels": LABEL_OPTIONS}
+
+@app.post("/api/screenshots/photos")
+async def screenshots_photos(file: UploadFile = File(...), property_id: str = Form(""),
+                             db: Session = Depends(get_db), user=Depends(current_user)):
+    data = await _read_capped(file, config.MAX_IMAGE_BYTES)
+    if len(data) > config.MAX_IMAGE_BYTES:
+        err(413, "Screenshot is too large.", "too_large",
+            f"Upload a screenshot under {config.MAX_IMAGE_BYTES // (1024 * 1024)} MB.")
+    if not _is_image_upload((file.filename or "").lower(), data):
+        err(400, "That file is not a screenshot image.", "bad_image",
+            "Upload a PNG or JPEG screenshot.")
+    # Heavy detect/save work off the event loop (threadpool), so job
+    # polling and Cancel stay responsive while a screenshot is read.
+    def _sync():
+        prop = org_get(db, models.Property, property_id, user, "Property") if property_id else None
+        existing = [im.phash for im in db.scalars(select(models.PropertyImage).where(
+            models.PropertyImage.property_id == prop.id)).all()] if prop else []
+        try:
+            crops = extract_screenshot_photos(data, existing_phashes=existing)
+        except Exception:
+            err(400, "That file is not a screenshot image.", "bad_image",
+                "Upload a PNG or JPEG screenshot.")
+        photos = []
+        for c in crops:
+            if prop:
+                # Extraction grants no rights: saved unknown, clean gated.
+                im = add_image_bytes(db, user, prop, c["image_bytes"],
+                                     source="screenshot", rights_status=None)
+                photos.append({**image_json(im), "region": c["region"],
+                               "confidence": c["confidence"]})
+            else:
+                photos.append({"region": c["region"], "confidence": c["confidence"],
+                               "width": c["width"], "height": c["height"]})
+        if prop:
+            count = db.scalar(select(func.count(models.PropertyImage.id)).where(
+                models.PropertyImage.property_id == prop.id)) or 0
+            prop.completeness = honest_completeness(
+                prop.fields, photos_count=int(count))["completeness"]
+            _invalidate_rendered(db, property_id=prop.id)
+            audit(db, user, "screenshot_photos", f"property={prop.id} photos={len(photos)}")
+            db.commit()
+        return photos
+    photos = await _offload(_sync)
+    return {"photos": photos,
+            "message": (f"{len(photos)} photo(s) taken from the screenshot. Check each one."
+                        if photos else "No property photo was found in that screenshot.")}
+
+def _brush_return(db, im, result):
+    return {**clean_status_json(im), "image": image_json(im),
+            "brush": {"version": result.get("version"),
+                      "can_undo": result.get("can_undo"),
+                      "can_redo": result.get("can_redo"),
+                      "method": result.get("method", "")}}
+
+@app.post("/api/images/{image_id}/clean-mask")
+def clean_mask(image_id: str, body: CleanMaskIn, db: Session = Depends(get_db),
+               user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    if not body.confirm_rights:
+        err(403, wm.BRUSH_RIGHTS_MSG, "rights_needed",
+            "Tick the confirmation that this is your own photo or you have permission to edit it.")
+    basis = body.rights_basis or (
+        im.rights_status if wm.normalize_rights(im.rights_status) in wm.ALLOWED_RIGHTS
+        else None)
+    # Tick confirms own-or-permission without naming which: pass a
+    # service basis but never record an invented rights_status.
+    service_basis = basis or "permission"
+    try:
+        result = wm.brush_clean_image(
+            db, im, strokes=body.strokes,
+            rights_confirmation={"confirmed": True, "basis": service_basis},
+            expected_version=body.expected_version)
+    except wm.RightsConfirmationRequired:
+        err(403, wm.BRUSH_RIGHTS_MSG, "rights_needed", "Confirm reuse rights first.")
+    except wm.VersionConflictError as e:
+        err(409, str(e), "version_conflict", "Reload the photo and paint again.")
+    except ValueError as e:
+        err(400, str(e), "validation", "Paint only over the mark on your own photo.")
+    if basis:
+        im.rights_status = result["rights_basis"]
+    im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+    audit(db, user, "image_brush_clean", f"image={im.id} basis={basis or 'own_or_permission_confirmed'} v={result['version']}")
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.commit(); db.refresh(im)
+    return _brush_return(db, im, result)
+
+@app.post("/api/images/{image_id}/clean-mask/undo")
+def clean_mask_undo(image_id: str, body: CleanMaskUndoIn,
+                    db: Session = Depends(get_db), user=Depends(current_user)):
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    try:
+        result = wm.undo_brush_image(db, im, expected_version=body.expected_version)
+    except wm.VersionConflictError as e:
+        err(409, str(e), "version_conflict", "Reload the photo and try again.")
+    except ValueError as e:
+        err(400, str(e), "validation", "Nothing to undo on this photo.")
+    audit(db, user, "image_brush_undo", f"image={im.id} v={result.get('version')}")
+    _invalidate_rendered(db, property_id=im.property_id)
+    db.commit(); db.refresh(im)
+    return _brush_return(db, im, result)
+
+@app.post("/api/templates/preview-html")
+def template_preview_html(body: TemplatePreviewIn, db: Session = Depends(get_db),
+                          user=Depends(current_user)):
+    prop = org_get(db, models.Property, body.property_id, user, "Property")
+    prof = (org_get(db, models.CompanyProfile, body.profile_id, user, "Profile")
+            if body.profile_id else db.scalar(select(models.CompanyProfile)
+            .where(models.CompanyProfile.org_id == user.org_id)
+            .order_by(models.CompanyProfile.created_at)))
+    try:
+        template_id = brochure_mod.resolve_template_id(body.template_id)
+    except Exception:
+        err(400, "That style was not found.", "bad_template", "Choose a style from the list.")
+    b = models.Brochure(org_id=user.org_id, property_id=prop.id,
+        profile_id=prof.id if prof else None, template_id=template_id,
+        layout=body.layout if body.layout in ("a4", "digital") else "a4",
+        language=body.language if body.language in ("en", "ur") else "en",
+        settings=dict(body.settings or {}))
+    return {"html": build_brochure_html(db, user, b, preview=True),
+            "template_id": template_id}
+
 # ---------- watermark auto-clean ----------
-def clean_status_json(im):
+def clean_status_json(im, db=None):
+    _cjob = _clean_job_for(db, im.id, im.org_id) if db is not None else None
     return {"image_id": im.id, "status": im.clean_status or "none",
             "progress": float(im.clean_progress or 0.0),
             "confidence": float(im.clean_confidence or 0.0),
@@ -2260,8 +3423,13 @@ def clean_status_json(im):
                                  .get("clean_gate") or {}).get("damage_gate_pass"),
             "error_code": getattr(im, "clean_error_code", "") or "",
             "engine_available": wm.engine_available(),
-            "cleaned_url": f"/api/images/{im.id}/cleaned-file" if im.cleaned_path else None,
-            "original_url": f"/api/images/{im.id}/original-file",
+            "cleaned_url": (_vurl(im, "cleaned-file", im.cleaned_path)
+                            if im.cleaned_path else None),
+            "original_url": _vurl(im, "original-file",
+                                  getattr(im, "original_path", None)
+                                  or im.file_path),
+            "working_url": _vurl(im, "working-file", im.file_path),
+            "before_url": _vurl(im, "working-file", im.file_path),
             # Track E/F checker contract
             "wm_status": _wm_status_out(im),
             "wm_class": _wm_class_out(im),
@@ -2274,13 +3442,17 @@ def clean_status_json(im):
                 getattr(im, "replacement_confidence", 0.0) or 0.0),
             "replacement_source": getattr(im, "replacement_source", "") or "",
             "replacement_needed": wm.replacement_needed(im),
-            "replacement_url": (f"/api/images/{im.id}/replacement-file"
+            "replacement_url": (_vurl(im, "replacement-file",
+                                      im.replacement_path)
                                 if getattr(im, "replacement_path", None) else None),
             "enhanced": _enhanced_out(im),
             "enhance_applied": getattr(im, "enhance_applied", None) or [],
-            "enhanced_url": (f"/api/images/{im.id}/enhanced-file"
+            "enhanced_url": (_vurl(im, "enhanced-file", im.enhanced_path)
                              if _enhanced_out(im) else None),
-            "image": image_json(im)}
+            "job_id": _cjob.id if _cjob else None,
+            "queue_position": (_queue_position(db, _cjob)
+                               if _cjob else 0),
+            "image": image_json(im, db)}
 
 @app.post("/api/images/{image_id}/clean", status_code=202)
 def clean_image(image_id: str, body: CleanIn | None = None,
@@ -2294,7 +3466,7 @@ def clean_image(image_id: str, body: CleanIn | None = None,
     prefer = body.prefer if body.prefer in ("auto", "fast", "ai") else "auto"
     job = wm.enqueue_clean(db, user, im, prefer=prefer, force=True)
     db.refresh(im)
-    out = clean_status_json(im)
+    out = clean_status_json(im, db)
     out["job_id"] = job.id if job else None
     if not wm.rights_allow_clean(im):
         out["rights_notice"] = wm.RIGHTS_NOTICE
@@ -2314,7 +3486,7 @@ def keep_original(image_id: str, db: Session = Depends(get_db), user=Depends(cur
     db.commit()
     try: wm.refresh_enhanced(db, im)
     except Exception: pass
-    return clean_status_json(im)
+    return clean_status_json(im, db)
 
 @app.post("/api/images/{image_id}/use-cleaned")
 def use_cleaned(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2338,15 +3510,81 @@ def use_cleaned(image_id: str, db: Session = Depends(get_db), user=Depends(curre
     db.commit()
     try: wm.refresh_enhanced(db, im)
     except Exception: pass
-    return clean_status_json(im)
+    return clean_status_json(im, db)
 
 @app.get("/api/images/{image_id}/clean-status")
 def clean_status(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
-    return clean_status_json(org_get(db, models.PropertyImage, image_id, user, "Image"))
+    return clean_status_json(org_get(db, models.PropertyImage, image_id, user, "Image"), db)
+
+@app.post("/api/images/{image_id}/clean/cancel")
+def cancel_clean(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
+    """Cancel this photo's clean job; its status settles immediately
+    (back to the pre-job choice) instead of polling forever."""
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    job = wm.cancel_clean_for_image(db, im)
+    audit(db, user, "image_clean_cancel", f"image={im.id}")
+    db.commit(); db.refresh(im)
+    out = clean_status_json(im)
+    out["job_id"] = job.id if job else None
+    out["cancelled"] = True
+    out["message"] = "Cleaning cancelled. Your photo is unchanged."
+    return out
+
+@app.post("/api/images/{image_id}/manual-clean")
+def manual_clean(image_id: str, body: ManualCleanIn,
+                 db: Session = Depends(get_db), user=Depends(current_user)):
+    """Manual brush clean: remove exactly the painted area. Same
+    rights gate as automatic cleaning; original always kept; the
+    result is a flagged candidate for human accept."""
+    im = org_get(db, models.PropertyImage, image_id, user, "Image")
+    if body.confirm_rights:
+        im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
+        audit(db, user, "image_rights_confirm", f"image={im.id} via=manual-clean")
+        db.commit()
+    if not wm.rights_allow_clean(im):
+        err(409, wm.RIGHTS_NOTICE, "rights_needed",
+            "Confirm you may reuse this photo (own / partner / permission "
+            "/ licensed), then paint over the logo.")
+    if not wm.engine_available():
+        err(503, "Photo-cleaning packages are missing on the server, so "
+                 "the painted area could not be cleaned. Your original "
+                 "photo is unchanged.", "engine_missing",
+            "Close and reopen the app, then try again.")
+    prefer = body.prefer if body.prefer in ("auto", "fast", "ai") else "auto"
+    try:
+        result = wm.manual_brush_clean(db, im, body.strokes, prefer=prefer)
+    except ValueError as e:
+        code = str(e)
+        if code == "rights_needed":
+            err(409, wm.RIGHTS_NOTICE, "rights_needed",
+                "Confirm you may reuse this photo, then paint again.")
+        if code == "brush_too_large":
+            err(422, "That painted area covers most of the photo, so it "
+                     "was not cleaned.", "brush_too_large",
+                "Paint only over the logo/watermark itself.")
+        if code == "file_missing":
+            err(404, "That photo file is missing on the server.",
+                "file_missing", "Re-upload the photo, then try again.")
+        err(422, "Paint over the logo first, then press Clean painted area.",
+            "bad_strokes", "Paint only over the logo/watermark itself.")
+    audit(db, user, "image_manual_clean",
+          f"image={im.id} coverage={result['coverage']:.3f}")
+    db.commit(); db.refresh(im)
+    try: wm.refresh_enhanced(db, im)
+    except Exception: pass
+    out = clean_status_json(im)
+    out["coverage"] = result["coverage"]
+    out["message"] = ("Painted area cleaned. Check before/after, then "
+                      "choose Use cleaned photo or Use original photo.")
+    return out
 
 @app.get("/api/watermark/ai-status")
 def watermark_ai_status(db: Session = Depends(get_db), user=Depends(current_user)):
-    return wm.ai_status(db, user.org_id)
+    out = wm.ai_status(db, user.org_id)
+    job_id = out.get("setup_job_id")
+    job = db.get(models.Job, job_id) if job_id else None
+    out["queue_position"] = _queue_position(db, job) if job else 0
+    return out
 
 @app.post("/api/watermark/ai-setup", status_code=202)
 def watermark_ai_setup(db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2370,11 +3608,7 @@ class OldLogoToggleIn(BaseModel):
 def old_logo_get(db: Session = Depends(get_db), user=Depends(current_user)):
     return wm.old_logo_status(db, user.org_id)
 
-@app.post("/api/watermark/old-logo")
-async def old_logo_upload(file: UploadFile = File(...),
-                          db: Session = Depends(get_db), user=Depends(current_user)):
-    require_role(user, "owner", "admin")
-    data = await _read_capped(file, 5 * 1024 * 1024)
+def _old_logo_upload_sync(db, user, data):
     if not wm.engine_available():
         err(503, "Photo-cleaning packages are missing on the server, so the "
                  "logo cannot be read yet.", "engine_missing",
@@ -2398,6 +3632,13 @@ async def old_logo_upload(file: UploadFile = File(...),
                          "خود بخود تلاش کیا جائے گا۔ پہلے سے شامل تصاویر کے لیے ہر "
                          "تصویر پر دوبارہ صفائی دبائیں۔")
     return out
+
+@app.post("/api/watermark/old-logo")
+async def old_logo_upload(file: UploadFile = File(...),
+                          db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    data = await _read_capped(file, 5 * 1024 * 1024)
+    return await _offload(_old_logo_upload_sync, db, user, data)
 
 @app.put("/api/watermark/old-logo")
 def old_logo_toggle(body: OldLogoToggleIn, db: Session = Depends(get_db),
@@ -2429,21 +3670,14 @@ def old_logo_file(db: Session = Depends(get_db), user=Depends(current_user)):
         err(404, "Logo file is missing.", "not_found", "Upload the logo again.")
     return FileResponse(path, media_type="image/png")
 
-@app.post("/api/watermark/old-logo/extract")
-async def old_logo_extract(file: UploadFile | None = File(None),
-                           image_id: str | None = Form(None),
-                           db: Session = Depends(get_db), user=Depends(current_user)):
-    """Take the old logo from one sample photo (uploaded, or an existing
-    property photo by image_id), save it as the template, and enable it."""
-    require_role(user, "owner", "admin")
+def _old_logo_extract_sync(db, user, data, image_id):
     if not wm.engine_available():
         err(503, "Photo-cleaning packages are missing on the server, so the "
                  "logo cannot be taken from a photo yet.", "engine_missing",
             "Close and reopen the app, "
             "then try again.")
     from .watermark import logo_template as lt
-    if file is not None:
-        data = await _read_capped(file, config.MAX_IMAGE_BYTES)
+    if data is not None:
         try:
             template, info = lt.extract_logo_from_photo(data)
         except Exception as e:
@@ -2477,6 +3711,17 @@ async def old_logo_extract(file: UploadFile | None = File(None),
                          "لیں: اگر یہ آپ کے پرانے لوگو جیسا نہ لگے تو لوگو کی تصویر "
                          "خود اپ لوڈ کریں۔ نئی تصاویر میں یہ لوگو خود بخود تلاش کیا جائے گا۔")
     return out
+
+@app.post("/api/watermark/old-logo/extract")
+async def old_logo_extract(file: UploadFile | None = File(None),
+                           image_id: str | None = Form(None),
+                           db: Session = Depends(get_db), user=Depends(current_user)):
+    """Take the old logo from one sample photo (uploaded, or an existing
+    property photo by image_id), save it as the template, and enable it."""
+    require_role(user, "owner", "admin")
+    data = await _read_capped(file, config.MAX_IMAGE_BYTES) \
+        if file is not None else None
+    return await _offload(_old_logo_extract_sync, db, user, data, image_id)
 
 # ---------- Track E: checker, replacement, enhancement, taught marks ----------
 @app.get("/api/properties/{property_id}/watermark-checker")
@@ -2515,6 +3760,8 @@ async def replace_original(image_id: str, request: Request,
     file = None
     candidate_image_id = None
     confirm_rights = False
+    file_bytes = None
+    file_name = ""
     ctype = (request.headers.get("content-type") or "").lower()
     if "application/json" in ctype:
         try:
@@ -2534,6 +3781,16 @@ async def replace_original(image_id: str, request: Request,
             form.get("candidate_image_id")
         confirm_rights = str(form.get("confirm_rights") or "").lower() \
             in ("1", "true", "yes", "on")
+    if file is not None:
+        file_bytes = await _read_capped(file, config.MAX_IMAGE_BYTES)
+        file_name = file.filename or ""
+    # Verification (hash/SSIM/clean check) is heavy sync work.
+    return await _offload(_replace_original_sync, db, user, image_id,
+                          candidate_image_id, confirm_rights,
+                          file_bytes, file_name)
+
+def _replace_original_sync(db, user, image_id, candidate_image_id,
+                           confirm_rights, file_bytes, file_name):
     im = org_get(db, models.PropertyImage, image_id, user, "Image")
     if confirm_rights:
         im.rights_confirmed_at = wm.now(); im.rights_confirmed_by = user.id
@@ -2551,14 +3808,14 @@ async def replace_original(image_id: str, request: Request,
             "fails, reinstall the app.")
     import cv2 as _cv2
     import numpy as _np
-    if file is not None:
-        data = await _read_capped(file, config.MAX_IMAGE_BYTES)
+    if file_bytes is not None:
+        data = file_bytes
         candidate = _cv2.imdecode(_np.frombuffer(data, dtype=_np.uint8),
                                   _cv2.IMREAD_COLOR)
         if candidate is None:
             err(400, "That file is not a readable photo.", "bad_image",
                 "Upload the original photo (JPEG, PNG or WebP).")
-        name = (file.filename or "").lower()
+        name = (file_name or "").lower()
         ext = ".png" if name.endswith(".png") else \
             ".webp" if name.endswith(".webp") else ".jpg"
         source = "upload"
@@ -2699,7 +3956,7 @@ def brochure_enhance_put(brochure_id: str, body: BrochureEnhanceIn,
     b.settings = st
     audit(db, user, "brochure_enhance_toggle",
           f"brochure={b.id} enabled={body.enabled}")
-    b.rendered = {}
+    _clear_rendered_files(b)
     db.commit()
     return {"brochure_id": b.id, "enhance": st.get("enhance"),
             "org_enhance": wm.enhance_settings(db, user.org_id)["enabled"]}
@@ -2716,19 +3973,7 @@ def taught_marks_get(db: Session = Depends(get_db), user=Depends(current_user)):
             "own_marks": [m for m in out if m["kind"] == "own"]}
 
 
-@app.post("/api/watermark/taught-marks")
-async def taught_mark_add(file: UploadFile = File(...),
-                          name: str = Form("mark"),
-                          kind: str = Form("own"),
-                          db: Session = Depends(get_db),
-                          user=Depends(current_user)):
-    """Teach a mark: kind=own ("this is mine — keep it") or
-    kind=platform ("this is a watermark — remove it")."""
-    require_role(user, "owner", "admin")
-    if kind not in ("own", "platform"):
-        err(400, "Choose whether this mark is yours or a watermark.",
-            "validation", "kind must be 'own' or 'platform'.")
-    data = await _read_capped(file, 5 * 1024 * 1024)
+def _taught_mark_sync(db, user, data, name, kind):
     if not wm.engine_available():
         err(503, "Photo packages are missing on the server, so the mark "
                  "cannot be read yet.", "engine_missing",
@@ -2758,6 +4003,21 @@ async def taught_mark_add(file: UploadFile = File(...),
                            "آپ کا نشان محفوظ ہو گیا۔ اس نشان والی تصاویر آپ "
                            "کی اپنی برانڈنگ سمجھ کر رکھی جائیں گی۔")}
 
+@app.post("/api/watermark/taught-marks")
+async def taught_mark_add(file: UploadFile = File(...),
+                          name: str = Form("mark"),
+                          kind: str = Form("own"),
+                          db: Session = Depends(get_db),
+                          user=Depends(current_user)):
+    """Teach a mark: kind=own ("this is mine — keep it") or
+    kind=platform ("this is a watermark — remove it")."""
+    require_role(user, "owner", "admin")
+    if kind not in ("own", "platform"):
+        err(400, "Choose whether this mark is yours or a watermark.",
+            "validation", "kind must be 'own' or 'platform'.")
+    data = await _read_capped(file, 5 * 1024 * 1024)
+    return await _offload(_taught_mark_sync, db, user, data, name, kind)
+
 
 @app.delete("/api/watermark/taught-marks/{mark_id}")
 def taught_mark_delete(mark_id: str, db: Session = Depends(get_db),
@@ -2784,8 +4044,54 @@ def reorder_images(body: ReorderIn, db: Session = Depends(get_db), user=Depends(
     ordered += [im for im in rows if im.id not in seen]
     for idx, im in enumerate(ordered):
         im.sort_order = idx
+    p.manual_photo_order = True  # auto-order must not reshuffle this
+    # Exactly one cover; the user's explicit order is kept as given
+    # (the arrange UI already puts the chosen cover first).
+    if ordered and not any(im.is_main and im.included for im in ordered):
+        for im in ordered: im.is_main = False
+        _inc = [im for im in ordered if im.included]
+        if _inc:
+            (photo_mod.choose_cover(_inc) or _inc[0]).is_main = True
     _invalidate_rendered(db, property_id=p.id)
     db.commit(); return {"message": "Order saved."}
+
+
+class ArrangeIn(BaseModel):
+    force_order: bool = True
+
+@app.post("/api/properties/{property_id}/photos/arrange")
+def arrange_photos(property_id: str, body: ArrangeIn = ArrangeIn(),
+                   db: Session = Depends(get_db), user=Depends(current_user)):
+    """Explicit "Arrange automatically": dedupe near-duplicates keeping
+    the sharpest copy (transferring caption/label/main), choose the
+    cover by score, and order by room label. A user-chosen main photo
+    is kept; force_order clears the manual-order flag."""
+    p = org_get(db, models.Property, property_id, user, "Property")
+    rows = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == p.id)
+        .order_by(models.PropertyImage.sort_order)).all()
+    for im in rows:
+        _ensure_blur(db, user, im)
+    kept, dropped = photo_mod.dedupe_clusters(rows)
+    loser_paths = []
+    for loser in dropped:
+        winner = next(k for k in kept
+                      if k.phash and loser.phash
+                      and phash_distance(k.phash, loser.phash) <= 5)
+        _transfer_photo_meta(winner, loser)
+        loser_paths += _image_file_paths(loser)
+        db.delete(loser)
+    db.flush()
+    ordered = _arrange_photos(db, p, user=user,
+                              force_order=bool(body.force_order))
+    _invalidate_rendered(db, property_id=p.id)
+    audit(db, user, "photos_arrange",
+          f"property={p.id} kept={len(kept)} duplicates={len(dropped)}")
+    db.commit()
+    _unlink_image_files(user, loser_paths)
+    return {"images": [image_json(i) for i in ordered],
+            "duplicates_removed": len(dropped),
+            "manual_photo_order": bool(p.manual_photo_order)}
 
 @app.post("/api/images/{image_id}/transform")
 def transform(image_id: str, body: TransformIn, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2828,9 +4134,26 @@ def transform(image_id: str, body: TransformIn, db: Session = Depends(get_db), u
     try:
         from PIL import Image as _PILImage
         with _PILImage.open(dest) as _img:
-            im.phash = phash(_img.convert("RGB"))
+            _rgb = _img.convert("RGB")
+            im.phash = phash(_rgb)
+            im.blur_score = blur_score(_rgb)
     except Exception:
         im.phash = ""
+    # A user-adjusted crop of a screenshot photo moves its stored bbox.
+    _bbox = getattr(im, "source_bbox", None) or {}
+    if body.crop and _bbox.get("w") and old_path:
+        try:
+            _scale_x = float(_bbox["w"]) / max(float(body.crop.get("w") or w), 1)
+            _bbox = {**_bbox,
+                     "x": int(_bbox.get("x", 0)
+                              + float(body.crop.get("x") or 0) * _scale_x),
+                     "y": int(_bbox.get("y", 0)
+                              + float(body.crop.get("y") or 0) * _scale_x),
+                     "w": int(w * _scale_x), "h": int(h * _scale_x)}
+            im.source_bbox = _bbox
+        except Exception:
+            pass
+    _refresh_cover_score(im)
     _invalidate_rendered(db, property_id=im.property_id)
     db.commit()
     # Files go only after the DB commit: a failed commit must not
@@ -2857,14 +4180,14 @@ def delete_image(image_id: str, db: Session = Depends(get_db), user=Depends(curr
     _invalidate_rendered(db, property_id=_prop_id)
     db.delete(im); db.flush()
     if _was_main:
-        # A property with photos must keep a main photo.
-        nxt = db.scalar(select(models.PropertyImage).where(
-            models.PropertyImage.property_id == _prop_id,
-            models.PropertyImage.included.is_(True))
-            .order_by(models.PropertyImage.sort_order).limit(1)) or db.scalar(
-            select(models.PropertyImage).where(
-                models.PropertyImage.property_id == _prop_id)
-            .order_by(models.PropertyImage.sort_order).limit(1))
+        # A property with photos must keep a main photo: the best
+        # remaining cover by score, not simply the first in line.
+        _rest = db.scalars(select(models.PropertyImage).where(
+            models.PropertyImage.property_id == _prop_id)).all()
+        for _im in _rest:
+            _ensure_blur(db, user, _im)
+            _refresh_cover_score(_im)
+        nxt = photo_mod.choose_cover(_rest) or (_rest[0] if _rest else None)
         if nxt:
             nxt.is_main = True
     db.commit()
@@ -2901,6 +4224,10 @@ def _image_file(image_id, request, db, kind="effective"):
         rp = wm.effective_thumb_rel_path(im)
     elif kind == "original":
         rp = im.original_path or im.file_path
+    elif kind == "working":
+        # The cropped working photo cleaning was applied to: the
+        # honest "before" for before/after comparison.
+        rp = im.file_path
     elif kind == "cleaned":
         rp = im.cleaned_path
         if not rp: err(404, "No cleaned copy yet.", "not_found", "Run Clean first.")
@@ -2926,7 +4253,8 @@ def _image_file(image_id, request, db, kind="effective"):
     _media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
               ".webp": "image/webp", ".gif": "image/gif"}.get(
                   path.suffix.lower(), "image/jpeg")
-    return FileResponse(path, media_type=_media)
+    return FileResponse(path, media_type=_media,
+                        headers={"Cache-Control": "no-cache"})
 
 @app.get("/api/images/{image_id}/file")
 def image_file(image_id: str, request: Request, db: Session = Depends(get_db)):
@@ -2939,6 +4267,10 @@ def image_thumb(image_id: str, request: Request, db: Session = Depends(get_db)):
 @app.get("/api/images/{image_id}/original-file")
 def image_original_file(image_id: str, request: Request, db: Session = Depends(get_db)):
     return _image_file(image_id, request, db, kind="original")
+
+@app.get("/api/images/{image_id}/working-file")
+def image_working_file(image_id: str, request: Request, db: Session = Depends(get_db)):
+    return _image_file(image_id, request, db, kind="working")
 
 @app.get("/api/images/{image_id}/cleaned-file")
 def image_cleaned_file(image_id: str, request: Request, db: Session = Depends(get_db)):
@@ -3253,7 +4585,7 @@ def patch_brochure(brochure_id: str, body: BrochurePatchIn, db: Session = Depend
                 st["profile_snapshot"] = _snap
                 b.settings = st; changed = True
     if changed:
-        b.rendered = {}  # never serve a stale PDF after an edit
+        _clear_rendered_files(b)  # never serve a stale PDF after an edit
         add_revision(db, b, "settings change")
     db.commit(); return brochure_json(b, db)
 
@@ -3295,11 +4627,11 @@ def regenerate_profile(brochure_id: str, db: Session = Depends(get_db), user=Dep
             "Choose a company profile first, then regenerate.")
     prof = org_get(db, models.CompanyProfile, b.profile_id, user, "Profile")
     st = dict(b.settings or {}); st["profile_snapshot"] = profile_snapshot(prof)
-    b.settings = st; b.rendered = {}
+    b.settings = st; _clear_rendered_files(b)
     add_revision(db, b, "regenerated with updated profile")
     db.commit(); return brochure_json(b, db)
 
-def build_brochure_html(db, user, b):
+def _brochure_render_inputs(db, user, b, preview=False):
     prop = org_get(db, models.Property, b.property_id, user, "Property")
     profile = db.get(models.CompanyProfile, b.profile_id) if b.profile_id else None
     if profile and profile.org_id != user.org_id: profile = None
@@ -3325,7 +4657,7 @@ def build_brochure_html(db, user, b):
         except Exception:
             continue
         if p.exists():
-            files.append(p); caps.append(im.caption or "")
+            files.append(p); caps.append(im.caption or ((getattr(im, 'room_label', '') or normalize_photo_label(getattr(im, 'label', ''))).replace('_', ' ').title() if (getattr(im, 'room_label', '') not in ('', 'other') or getattr(im, 'label', '')) else ''))
     _lp = profile.get("logo_path") if isinstance(profile, dict) else getattr(profile, "logo_path", None)
     logo = None
     if _lp:
@@ -3337,26 +4669,66 @@ def build_brochure_html(db, user, b):
             # Snapshot logo from another org (restore) or a stale path:
             # render without a logo instead of failing the brochure.
             logo = None
-    return brochure_mod.build_html(b, prop, profile, files, logo, captions=caps)
+    _fn = brochure_mod.build_preview_html if preview else brochure_mod.build_html
+    html_text = _fn(b, prop, profile, files, logo, captions=caps)
+    return html_text, files, logo
 
-@app.post("/api/brochures/{brochure_id}/preview")
-def preview_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
-    b = org_get_brochure(db, brochure_id, user)
+def build_brochure_html(db, user, b, preview=False):
+    return _brochure_render_inputs(db, user, b, preview=preview)[0]
+
+def _brochure_html_and_hash(db, user, b):
+    """(html, render_hash) for the brochure as it stands right now.
+    The hash covers the full payload + template + photo/logo bytes
+    (see brochure.render_hash), so preview and download can prove
+    they are the same brochure or warn that something changed."""
+    html_text, files, logo = _brochure_render_inputs(db, user, b)
+    return html_text, brochure_mod.render_hash(html_text, files, logo)
+
+def _preview_sync(db, user, b, stage_cb=None):
     _require_brochure_no_blocking_conflicts(db, b, user)
-    html_text = build_brochure_html(db, user, b)
+    if stage_cb:
+        stage_cb(20, "Building brochure…")
+    html_text, rhash = _brochure_html_and_hash(db, user, b)
+    if stage_cb:
+        stage_cb(50, "Rendering preview pages…")
     out_dir = org_dir(user.org_id) / "brochures" / b.id
     try:
         files = brochure_mod.render(html_text, out_dir, "preview", b.layout, "png")
     except Exception as e:
         err(500, "Preview rendering failed.", "render_failed",
             "Try again; if it keeps failing, reduce photo sizes or choose another template.")
-    rendered = dict(b.rendered or {}); rendered["preview"] = [rel(f) for f in files]; b.rendered = rendered
+    rendered = dict(b.rendered or {}); rendered["preview"] = [rel(f) for f in files]
+    hashes = _render_hashes(b); hashes["preview"] = rhash; rendered["_hashes"] = hashes
+    b.rendered = rendered
     db.commit()
     tok = security.sign_file_token(b.id, user.org_id)
     return {"pages": [{"image_url": f"/api/brochures/{b.id}/preview/{i+1}?token={tok}"}
                       for i in range(len(files))],
             "photo_warnings": _photo_warnings(db, b.property_id),
+            "render_hash": rhash,
             "html_url": f"/api/brochures/{b.id}/html?token={tok}"}
+
+
+@app.post("/api/brochures/{brochure_id}/preview")
+def preview_brochure(brochure_id: str, body: PreviewIn | None = None,
+                     db: Session = Depends(get_db), user=Depends(current_user)):
+    b = org_get_brochure(db, brochure_id, user)
+    _require_brochure_no_blocking_conflicts(db, b, user)
+    if body is not None and body.background:
+        for existing in db.scalars(select(models.Job).where(
+                models.Job.org_id == user.org_id,
+                models.Job.kind == "preview",
+                models.Job.brochure_id == b.id,
+                models.Job.status.in_(("queued", "running")))).all():
+            return {"job_id": existing.id, "status": existing.status,
+                    "queue_position": _queue_position(db, existing)}
+        job = models.Job(org_id=user.org_id, user_id=user.id,
+                         kind="preview", brochure_id=b.id,
+                         payload={}, message="Queued")
+        db.add(job); db.commit()
+        return {"job_id": job.id, "status": job.status,
+                "queue_position": _queue_position(db, job)}
+    return _preview_sync(db, user, b)
 
 def _brochure_file_access(brochure_id, request, db):
     b = db.get(models.Brochure, brochure_id)
@@ -3388,10 +4760,36 @@ def render_brochure(brochure_id: str, body: RenderIn, db: Session = Depends(get_
     _require_brochure_no_blocking_conflicts(db, b, user)
     if body.format not in ("pdf", "png", "jpg"):
         err(400, "Format must be pdf, png or jpg.", "bad_format", "Choose PDF for print, PNG/JPG for sharing.")
+    _, rhash = _brochure_html_and_hash(db, user, b)
+    hashes = _render_hashes(b)
+    preview_hash = hashes.get("preview")
+    changed_since_preview = bool(preview_hash and preview_hash != rhash)
+    rendered = dict(b.rendered or {})
+    # Reuse: this exact brochure (same render hash) was already rendered
+    # in this format -- or, for PNG, the preview pages ARE the export.
+    reuse_from = None
+    if hashes.get(body.format) == rhash and rendered.get(body.format):
+        reuse_from = body.format
+    elif body.format == "png" and preview_hash == rhash and rendered.get("preview"):
+        reuse_from = "preview"
+    if reuse_from:
+        files = rendered[reuse_from]
+        if isinstance(files, str): files = [files]
+        if files and all(abs_path(f, user.org_id).exists() for f in files):
+            if reuse_from != body.format:
+                rendered[body.format] = list(files)
+                hashes[body.format] = rhash; rendered["_hashes"] = hashes
+                b.rendered = rendered; db.commit()
+            return {"job_id": None, "reused": True, "render_hash": rhash,
+                    "preview_render_hash": preview_hash,
+                    "changed_since_preview": changed_since_preview,
+                    "photo_warnings": _photo_warnings(db, b.property_id)}
     job = models.Job(org_id=user.org_id, user_id=user.id, kind="render", brochure_id=b.id,
                      payload={"format": body.format}, message="Queued")
     db.add(job); db.commit()
-    return {"job_id": job.id,
+    return {"job_id": job.id, "reused": False, "render_hash": rhash,
+            "preview_render_hash": preview_hash,
+            "changed_since_preview": changed_since_preview,
             "photo_warnings": _photo_warnings(db, b.property_id)}
 
 @app.get("/api/brochures/{brochure_id}/download")
@@ -3403,6 +4801,14 @@ def download_brochure(brochure_id: str, format: str = "pdf",
         err(400, "Format must be pdf, png or jpg.", "bad_format", "Choose PDF for print, PNG/JPG for sharing.")
     rendered = b.rendered or {}
     files = rendered.get(format)
+    stored_hash = _render_hashes(b).get(format)
+    if files and stored_hash:
+        _, current_hash = _brochure_html_and_hash(db, user, b)
+        if current_hash != stored_hash:
+            err(409, "The brochure changed after this file was made, so it "
+                     "no longer matches the current details.",
+                "stale_render",
+                "Tap Download again to make a fresh file from the latest details.")
     if not files:
         err(404, f"No {format.upper()} has been generated yet.", "not_rendered",
             "Tap Download/Render first and wait for it to finish.")
@@ -3439,7 +4845,7 @@ def restore_revision(brochure_id: str, rev: int, db: Session = Depends(get_db), 
     for k in ("template_id", "layout", "language", "profile_id", "title", "status"):
         if k in snap: setattr(b, k, snap[k])
     b.settings = snap.get("settings") or {}
-    b.rendered = {}
+    _clear_rendered_files(b)
     add_revision(db, b, f"restored rev {rev}"); db.commit()
     return brochure_json(b, db)
 
@@ -3457,6 +4863,8 @@ def build_export_zip(db, org_id) -> bytes:
                             "previous_branding": p.previous_branding, "warnings": p.warnings,
                             "conflicts": p.conflicts, "completeness": p.completeness,
                             "extra_specs": getattr(p, "extra_specs", None) or [],
+                            "manual_photo_order": bool(
+                                getattr(p, "manual_photo_order", False)),
                             "extraction": getattr(p, "extraction", None) or {}}
                            for p in rows(models.Property)],
             "images": [{"id": i.id, "property_id": i.property_id, "file_path": i.file_path,
@@ -3472,6 +4880,14 @@ def build_export_zip(db, org_id) -> bytes:
                         "clean_coverage": i.clean_coverage, "clean_regions": i.clean_regions,
                         "rights_confirmed_at": i.rights_confirmed_at.isoformat()
                             if i.rights_confirmed_at else None,
+                        "room_label": getattr(i, "room_label", "other"),
+                        "room_label_confidence": getattr(i, "room_label_confidence", 0.0),
+                        "room_label_user_set": bool(getattr(i, "room_label_user_set", False)),
+                        "blur_score": getattr(i, "blur_score", 0.0),
+                        "cover_score": getattr(i, "cover_score", 0.0),
+                        "is_main_user_set": bool(getattr(i, "is_main_user_set", False)),
+                        "source_bbox": getattr(i, "source_bbox", None) or {},
+                        "detection_confidence": getattr(i, "detection_confidence", 0.0),
                         "wm_status": i.wm_status, "wm_class": i.wm_class,
                         "wm_confidence": i.wm_confidence, "wm_evidence": i.wm_evidence,
                         "wm_user_set": i.wm_user_set,
@@ -3528,10 +4944,7 @@ def list_backups(db: Session = Depends(get_db), user=Depends(current_user)):
     return [{"id": r.id, "bytes": r.bytes,
              "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
 
-@app.post("/api/restore")
-async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db), user=Depends(current_user)):
-    require_role(user, "owner", "admin")
-    data = await _read_capped(file, 200 * 1024 * 1024)
+def _restore_sync(db, user, data):
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
         infos = z.infolist()
@@ -3629,7 +5042,8 @@ async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db)
             nearby=p.get("nearby") or [], previous_branding=p.get("previous_branding") or {},
             warnings=p.get("warnings") or [], conflicts=p.get("conflicts") or [],
             completeness=min(1.0, max(0.0, _f(p.get("completeness")))),
-            extra_specs=p.get("extra_specs") or [], extraction=p.get("extraction") or {})
+            extra_specs=p.get("extra_specs") or [], extraction=p.get("extraction") or {},
+            manual_photo_order=bool(p.get("manual_photo_order")))
         db.add(row); db.flush(); id_map[p["id"]] = row.id
         imported["properties"] += 1
     for i in payload.get("images", []):
@@ -3655,6 +5069,14 @@ async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db)
             clean_regions=i.get("clean_regions") if isinstance(i.get("clean_regions"), list) else [],
             rights_confirmed_at=_parse_dt(i.get("rights_confirmed_at")),
             rights_confirmed_by=(user.id if i.get("rights_confirmed_at") else None),
+            label=(photo_mod.normalize_room_label(i.get("room_label") or i.get("label")) or "other"),
+            room_label=(photo_mod.normalize_room_label(i.get("room_label") or i.get("label")) or "other"),
+            room_label_confidence=_f(i.get("room_label_confidence")),
+            room_label_user_set=bool(i.get("room_label_user_set")),
+            blur_score=_f(i.get("blur_score")), cover_score=_f(i.get("cover_score")),
+            is_main_user_set=bool(i.get("is_main_user_set")),
+            source_bbox=i.get("source_bbox") if isinstance(i.get("source_bbox"), dict) else {},
+            detection_confidence=_f(i.get("detection_confidence")),
             wm_status=_s(i.get("wm_status"), 20), wm_class=_s(i.get("wm_class"), 20),
             wm_confidence=_f(i.get("wm_confidence")),
             wm_evidence=i.get("wm_evidence") if isinstance(i.get("wm_evidence"), dict) else {},
@@ -3709,6 +5131,13 @@ async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db)
             "brochures": imported["brochures"],
             "images": imported["images"],
             "profiles": imported["profiles"]}
+
+@app.post("/api/restore")
+async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    data = await _read_capped(file, 200 * 1024 * 1024)
+    # Unzipping + importing a whole backup is heavy sync work.
+    return await _offload(_restore_sync, db, user, data)
 
 # ---------- AI / bookmarklet ----------
 @app.post("/api/ai/polish")
@@ -3788,6 +5217,79 @@ def bookmarklet(user=Depends(current_user)):
 
 # ---------- job runner ----------
 _runner_started = False
+# Test/maintenance hook: while set, workers leave queued jobs queued.
+_jobs_paused = threading.Event()
+
+def _photo_progress(progress, base, span):
+    """Map per-photo (done,total) onto a real progress slice."""
+    def cb(done, total):
+        pct = base + int(span * done / max(total, 1))
+        progress(min(pct, base + span),
+                 f"Saving photos… {done} of {total}")
+    return cb
+
+def _run_input_job(db, user, job, progress, cancelled):
+    """paste/capture/screenshots/upload/screenshot as a background job."""
+    payload = job.payload or {}
+    method = payload.get("method") or ""
+    input_path = abs_path(payload["input_file"], job.org_id)
+    meta = json.loads(input_path.read_text())
+    data_bytes = None
+    if meta.get("data_file"):
+        data_bytes = (input_path.parent / meta["data_file"]).read_bytes()
+    merge_id = meta.get("merge_into_property_id")
+    pre_ids = {r.id for r in db.scalars(select(models.Property).where(
+        models.Property.org_id == user.org_id)).all()}
+    photo_cb = _photo_progress(progress, 55, 43)
+    try:
+        if method == "paste":
+            out = _paste_sync(db, user, meta, stage_cb=progress,
+                              cancel_check=cancelled, progress_cb=photo_cb)
+        elif method == "capture":
+            out = _save_capture(db, user, meta,
+                                method="bookmarklet_capture",
+                                stage_cb=progress, cancel_check=cancelled,
+                                progress_cb=photo_cb)
+        elif method == "screenshots":
+            out = _screenshots_sync(db, user, meta, stage_cb=progress,
+                                    cancel_check=cancelled,
+                                    progress_cb=photo_cb)
+        elif method == "upload":
+            out = _upload_sync(db, user, meta.get("filename") or "",
+                               data_bytes or b"",
+                               meta.get("source_url") or "", merge_id,
+                               stage_cb=progress, cancel_check=cancelled,
+                               progress_cb=photo_cb)
+        elif method == "screenshot":
+            target = _merge_target(db, user, merge_id)
+            out = _save_screenshot(db, user, data_bytes or b"",
+                                   meta.get("ocr_text") or "",
+                                   meta.get("source_url"), target,
+                                   stage_cb=progress,
+                                   cancel_check=cancelled,
+                                   progress_cb=photo_cb)
+        else:
+            raise ValueError(f"Unknown input method {method!r}")
+    except InterruptedError:
+        # Cancel mid-save: remove a half-saved NEW property; a merge
+        # target is the user's existing property and is never deleted.
+        db.rollback()
+        if not merge_id:
+            for prop in db.scalars(select(models.Property).where(
+                    models.Property.org_id == user.org_id)).all():
+                if prop.id not in pre_ids:
+                    shutil.rmtree(
+                        org_dir(user.org_id) / "images" / prop.id,
+                        ignore_errors=True)
+                    db.delete(prop)
+            db.commit()
+        raise
+    finally:
+        _discard_job_input(job)
+    prop = out.get("property") or {}
+    job.property_id = prop.get("id")
+    job.result = out
+    audit(db, user, "extract_input_done", method)
 def _run_job(db, job):
     user = db.get(models.User, job.user_id) if job.user_id else None
     if not user:
@@ -3802,7 +5304,7 @@ def _run_job(db, job):
     try:
         if job.kind == "extract":
             result = extraction.extract_from_url(job.payload["url"], progress)
-            progress(90, "Saving property and photos…")
+            progress(93, "Saving property and photos…")
 
             def _cancelled():
                 db.refresh(job)
@@ -3811,14 +5313,26 @@ def _run_job(db, job):
             _pre_ids = {r.id for r in db.scalars(select(models.Property).where(
                 models.Property.org_id == user.org_id,
                 models.Property.source_url == job.payload["url"])).all()}
+            _target_id = (job.payload or {}).get(
+                "merge_into_property_id")
+            _target = _merge_target(db, user, _target_id) \
+                if _target_id else None
             try:
-                prop = save_extracted(db, user, result, job.payload["url"],
-                                      method="url", cancel_check=_cancelled)
+                prop = save_extracted(
+                    db, user, result, job.payload["url"],
+                    method="url", cancel_check=_cancelled,
+                    merge_into=_target,
+                    progress_cb=_photo_progress(progress, 93, 6))
             except InterruptedError:
-                # Cancel during photo download: the property row was
-                # already committed. Remove the partial property so a
-                # cancelled job leaves nothing half-saved behind.
+                # Cancel during photo download: a newly created
+                # property row was already committed — remove the
+                # partial property so a cancelled job leaves nothing
+                # half-saved. A merge target is the user's existing
+                # property and is NEVER deleted; merged fields stay
+                # (they only added, never erased).
                 db.rollback()
+                if _target is not None:
+                    raise
                 for _p in db.scalars(select(models.Property).where(
                         models.Property.org_id == user.org_id,
                         models.Property.source_url == job.payload["url"])).all():
@@ -3829,9 +5343,22 @@ def _run_job(db, job):
                 db.commit()
                 raise
             job.property_id = prop.id
+            _payload = property_json(db, prop)
             job.result = {"property_id": prop.id,
-                          "extraction": property_json(db, prop)["extraction"]}
+                          "extraction": _payload["extraction"],
+                          "merge_report": _payload.get("merge_report")}
             audit(db, user, "extract_done", job.payload["url"])
+        elif job.kind == "extract_input":
+            def _cancelled_input():
+                db.refresh(job)
+                return bool(job.cancel_requested)
+            _run_input_job(db, user, job, progress, _cancelled_input)
+        elif job.kind == "preview":
+            b = org_get_brochure(db, job.brochure_id, user)
+            out = _preview_sync(db, user, b, stage_cb=progress)
+            progress(95, "Preview ready…")
+            job.result = out
+            audit(db, user, "preview", f"brochure={b.id}")
         elif job.kind == "clean":
             wms = wm_settings(db, user.org_id)
             try:
@@ -3842,8 +5369,15 @@ def _run_job(db, job):
                              progress=lambda pct, msg: progress(int(pct * 100), msg),
                              threshold=threshold)
             db.refresh(job)
-            if job.cancel_requested and job.status == "done":
+            if job.cancel_requested and job.status == "failed":
+                # Cancelled while failing: honest status is cancelled.
                 job.status = "cancelled"; job.message = "Cancelled"
+                _reset_clean_after_cancel(db, job)
+            elif job.cancel_requested and job.status == "done":
+                # Cancel landed after the result committed: keep the
+                # honest done result, but never leave the photo in
+                # pending/cleaning.
+                wm.reset_after_cancel(db, job)
             audit(db, user, "image_clean",
                   f"image={(job.payload or {}).get('image_id')} status={job.status}")
             db.commit()
@@ -3852,8 +5386,11 @@ def _run_job(db, job):
             wm.run_ai_setup_job(db, job,
                                 progress=lambda pct, msg: progress(int(pct * 100), msg))
             db.refresh(job)
-            if job.cancel_requested and job.status == "done":
+            if job.cancel_requested and job.status in ("done", "failed"):
+                # The downloader reports a cancel as "failed"; the user
+                # asked to stop, so the honest status is cancelled.
                 job.status = "cancelled"; job.message = "Cancelled"
+                job.error = None
             audit(db, user, "watermark_ai_setup_done", job.status)
             db.commit()
             return
@@ -3876,15 +5413,36 @@ def _run_job(db, job):
                 job.message = "Blocked by conflicting details"
                 db.commit()
                 return
-            html_text = build_brochure_html(db, user, b)
+            html_text, rhash = _brochure_html_and_hash(db, user, b)
             progress(50, "Rendering pages…")
             fmt = job.payload.get("format", "pdf")
             out_dir = org_dir(user.org_id) / "brochures" / b.id
             files = brochure_mod.render(html_text, out_dir, f"brochure-{fmt}", b.layout, fmt)
+            rendered = dict(b.rendered or {}); rendered[fmt] = [rel(f) for f in files]
+            hashes = _render_hashes(b)
+            preview_hash = hashes.get("preview")
+            hashes[fmt] = rhash; rendered["_hashes"] = hashes
+            b.rendered = rendered
+            def _render_cancelled():
+                with SessionLocal() as _s2:
+                    _j = _s2.get(models.Job, job.id)
+                    return bool(_j and _j.cancel_requested)
+            def _render_prog(pct, msg):
+                if _render_cancelled():
+                    raise InterruptedError("Cancelled by user.")
+                progress(50 + int(pct) // 2, msg)
+            files = brochure_mod.render(html_text, out_dir, f"brochure-{fmt}", b.layout, fmt,
+                                        progress=_render_prog, cancel_check=_render_cancelled)
             rendered = dict(b.rendered or {}); rendered[fmt] = [rel(f) for f in files]; b.rendered = rendered
             add_revision(db, b, f"rendered {fmt}")
-            job.result = {"format": fmt, "download_url": f"/api/brochures/{b.id}/download?format={fmt}"}
+            job.result = {"format": fmt, "download_url": f"/api/brochures/{b.id}/download?format={fmt}",
+                          "render_hash": rhash, "preview_render_hash": preview_hash,
+                          "changed_since_preview": bool(preview_hash and preview_hash != rhash)}
             audit(db, user, "render", f"brochure={b.id} format={fmt}")
+        # Commit before refresh: refresh would discard the uncommitted
+        # property_id/result set above (URL jobs finished "done" with
+        # no property for the UI to open).
+        db.commit()
         db.refresh(job)
         if job.cancel_requested:
             job.status = "cancelled"; job.message = "Cancelled"; db.commit(); return
@@ -3909,11 +5467,25 @@ def _run_job(db, job):
             (job.payload or {}).get("url", ""), "url", status="invalid_url",
             error_code="invalid_url", error_message=str(e))}
         db.commit()
+    except ApiError as e:
+        db.rollback()
+        job.status = "failed"; job.error = e.detail; job.fix = e.fix
+        job.message = "Failed"
+        if e.extraction is not None:
+            job.result = {"extraction": e.extraction}
+        db.commit()
     except InterruptedError:
+        db.rollback()
+        _reset_clean_after_cancel(db, job)
         job.status = "cancelled"; job.message = "Cancelled"; db.commit()
+        if job.kind == "clean":
+            try: wm.reset_after_cancel(db, job)
+            except Exception: pass
     except Exception as e:
         job.status = "failed"; job.error = "The job failed on the server."
         job.fix = "Try again; if it keeps failing, use Paste/Upload or check the server log."
+        if job.kind == "extract_input":
+            _discard_job_input(job)
         if job.kind == "extract":
             import logging
             logging.getLogger("app").exception("Extract job failed")
@@ -3923,15 +5495,25 @@ def _run_job(db, job):
                 error_message="The job failed on the server.")}
         db.commit()
 
-def _runner_loop():
+def _runner_loop(lane="interactive"):
+    kinds = JOB_LANES[lane]
     while True:
         try:
+            if _jobs_paused.is_set():
+                time.sleep(0.2)
+                continue
             db = SessionLocal()
             try:
-                job = db.scalar(select(models.Job).where(models.Job.status == "queued")
-                                .order_by(models.Job.created_at).limit(1))
+                queued = db.scalars(select(models.Job).where(
+                    models.Job.status == "queued",
+                    models.Job.kind.in_(kinds))).all()
+                queued.sort(key=lambda j: (
+                    JOB_PRIORITY.get(j.kind, 5), j.created_at, j.id))
+                job = queued[0] if queued else None
                 if job:
-                    job.status = "running"; job.progress = max(job.progress, 1); db.commit()
+                    job.status = "running"
+                    job.progress = max(job.progress, 1)
+                    db.commit()
                     _run_job(db, job)
                 else:
                     time.sleep(0.7)
@@ -3960,7 +5542,7 @@ def startup():
                 for b in db.scalars(select(models.Brochure)).all():
                     cut = cutoff_by_org.get(b.org_id)
                     if cut and b.updated_at and _aware(b.updated_at) < cut and b.rendered:
-                        b.rendered = {}
+                        _clear_rendered_files(b)
                 db.commit()
         except Exception:
             db.rollback()
@@ -3968,7 +5550,10 @@ def startup():
         db.close()
     if not _runner_started and os.environ.get("BROCHURE_DISABLE_JOBS") != "1":
         _runner_started = True
-        threading.Thread(target=_runner_loop, daemon=True, name="job-runner").start()
+        for _lane in ("interactive", "heavy"):
+            threading.Thread(target=_runner_loop, args=(_lane,),
+                             daemon=True,
+                             name=f"job-runner-{_lane}").start()
     # Pay Chromium cold-start at app start, not on the first PDF.
     # Best-effort background thread; never blocks or breaks startup.
     if os.environ.get("BROCHURE_DISABLE_WARMUP") != "1":

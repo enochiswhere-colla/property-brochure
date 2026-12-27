@@ -25,6 +25,10 @@ def init_db():
             for name in ("extra_specs", "extraction"):
                 if name not in cols:
                     conn.execute(text(f"ALTER TABLE properties ADD COLUMN {name} JSON"))
+            if "manual_photo_order" not in cols:
+                conn.execute(text(
+                    "ALTER TABLE properties ADD COLUMN "
+                    "manual_photo_order BOOLEAN DEFAULT 0"))
     # Watermark auto-clean columns (alembic 0002 mirror for create_all DBs)
     if "property_images" in insp.get_table_names():
         cols = {c["name"] for c in insp.get_columns("property_images")}
@@ -66,6 +70,16 @@ def init_db():
             "enhance_base": "VARCHAR(500) DEFAULT ''",
             "wm_user_set": "BOOLEAN DEFAULT 0",
             "enhance_override": "BOOLEAN",
+            # Agent B PHOTOS: arranging + screenshot provenance (0006 mirror)
+            "room_label": "VARCHAR(20) DEFAULT 'other'",
+            "room_label_confidence": "FLOAT DEFAULT 0",
+            "room_label_user_set": "BOOLEAN DEFAULT 0",
+            "blur_score": "FLOAT DEFAULT 0",
+            "cover_score": "FLOAT DEFAULT 0",
+            "is_main_user_set": "BOOLEAN DEFAULT 0",
+            "source_bbox": "JSON",
+            "detection_confidence": "FLOAT DEFAULT 0",
+            "label": "VARCHAR(30) DEFAULT ''",
         }
         with engine.begin() as conn:
             for name, ddl in wm_cols.items():

@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Internal Phase Reports
+# Brochures — Internal Phase Reports
 
 Internal exit-criteria checklist for Phases 1–9. The coordinator fills in
 results as each phase completes: tick the box, add evidence (command,

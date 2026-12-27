@@ -12,7 +12,10 @@ import {
 import {TemplateThumb} from './ui';
 import {AuthImg} from './authimg';
 import {blockedSiteForLink, readRichClipboard} from '../lib/repair';
-import {BlockedLinkNotice, LinkRefusedNote} from './smartadd';
+import {
+  BlockedLinkNotice, LinkRefusedNote, SearchingLinkNotice,
+  useBlockedLinkAttempt,
+} from './smartadd';
 
 // --- Authenticated template thumbnail ------------------------------------
 // GET /templates/{id}/thumb needs the login token, so a plain <img src>
@@ -182,7 +185,7 @@ export function PropertyLinkBox({
   initialUrl?: string;
   busy?: boolean;
   disabled?: boolean;
-  onStart: (url: string) => void;
+  onStart: (url: string, job?: any) => void;
   onAlternative?: (kind: LinkAlternative) => void;
   showAlternatives?: boolean;
 }) {
@@ -192,12 +195,14 @@ export function PropertyLinkBox({
   const [note, setNote] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const check = value.trim() ? validatePropertyLink(value) : null;
-  // Instant notice, before any submit/server wait: these sites block
-  // direct reading by policy, so Start must never send the link.
+  // No refusal before searching (PC test 2026-12-27): a link to a
+  // site that blocks direct reading still gets a real Searching
+  // attempt on Start; only then the blocked message + one-click way.
   const blockedSite = value.trim() ? blockedSiteForLink(value) : null;
+  const {phase, attempt, reset: resetAttempt, searching, job, cancel} =
+    useBlockedLinkAttempt();
 
   const start = () => {
-    if (blockedSite) return;
     const result = validatePropertyLink(value);
     if (!result.ok) {
       setError(t(result.error === 'empty' ? 'linkEmpty'
@@ -207,6 +212,12 @@ export function PropertyLinkBox({
     }
     setError('');
     setValue(result.url);
+    if (blockedSite) {
+      void attempt(result.url).then(({outcome, job: doneJob}) => {
+        if (outcome === 'done') onStart(result.url, doneJob);
+      });
+      return;
+    }
     onStart(result.url);
   };
 
@@ -219,6 +230,7 @@ export function PropertyLinkBox({
       const fromHtml = rich.html?.match(/href=["'](https?:\/\/[^"']+)["']/i)?.[1] || '';
       const text = (rich.text || fromHtml).trim();
       if (!text) { setNote(t('clipboardEmpty')); return; }
+      resetAttempt();
       setValue(text);
       if (!blockedSiteForLink(text)) {
         const result = validatePropertyLink(text);
@@ -242,7 +254,7 @@ export function PropertyLinkBox({
         dir="ltr" className="input !py-3.5 !text-base" placeholder={t('linkPlaceholder')}
         value={value} disabled={disabled || busy}
         aria-invalid={!!error} aria-describedby="property-link-msg"
-        onChange={(e) => { setValue(e.target.value); setError(''); setNote(''); }}
+        onChange={(e) => { resetAttempt(); setValue(e.target.value); setError(''); setNote(''); }}
         onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); start(); } }}
       />
       <div id="property-link-msg" aria-live="polite">
@@ -256,7 +268,15 @@ export function PropertyLinkBox({
                   <CheckCircle2 size={16} />{t('linkReady')}</p>
               : null}
       </div>
-      {blockedSite && (
+      {searching && blockedSite && (
+        <SearchingLinkNotice site={blockedSite.label} job={job}
+          onCancel={cancel} />
+      )}
+      {phase === 'failed' && blockedSite && (
+        <p className="text-sm mt-3 font-semibold text-red-600 dark:text-red-400"
+          role="alert">{t('searchingLinkFailed')}</p>
+      )}
+      {phase === 'blocked' && blockedSite && (
         <BlockedLinkNotice site={blockedSite.label} onAlternative={onAlternative} />
       )}
       <div className="flex flex-wrap gap-2 mt-3">
@@ -264,13 +284,14 @@ export function PropertyLinkBox({
           <ClipboardPaste size={17} />{t('pasteBtn')}
         </button>
         <button type="button" className="btn2" disabled={!value || busy || disabled}
-          onClick={() => { setValue(''); setError(''); setNote(''); inputRef.current?.focus(); }}>
+          onClick={() => { resetAttempt(); setValue(''); setError(''); setNote(''); inputRef.current?.focus(); }}>
           <Eraser size={17} />{t('clearBtn')}
         </button>
         <button type="button" className="btn flex-1 sm:flex-none sm:px-8"
-          disabled={disabled || busy || !!blockedSite}
+          disabled={disabled || busy || searching}
           onClick={start}>
-          <Play size={17} />{busy ? t('loading') : t('startBtn')}
+          <Play size={17} />{searching ? t('searchingBtn')
+            : busy ? t('loading') : t('startBtn')}
         </button>
       </div>
       {showAlternatives && onAlternative && (

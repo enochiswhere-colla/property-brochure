@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator API Contract (v1)
+# Brochures API Contract (v1)
 Base: `/api`. JSON. Auth: `Authorization: Bearer <access_jwt>`; refresh via httpOnly cookie `app_refresh` (POST /api/auth/refresh). Errors: `{detail, code, fix}` plain language.
 
 ## Auth

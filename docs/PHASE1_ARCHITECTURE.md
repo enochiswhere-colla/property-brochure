@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Phase 1 Architecture
+# Brochures — Phase 1 Architecture
 
 Status: Phase 1 (research/architecture) design record, 2026-12-18.
 Companion documents: `API_CONTRACT.md` (endpoint contract),

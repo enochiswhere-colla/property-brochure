@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Hosting & Deployment
+# Brochures — Hosting & Deployment
 
 Researched 2026-12-18 (provider pages via search summaries dated
 Sep–Dec 2026; re-check before committing — free tiers change, sometimes

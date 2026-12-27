@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Backup & Recovery
+# Brochures — Backup & Recovery
 
 - **Export** (Settings → Export): ZIP with all organization data (JSON) +
   files (photos, logos, rendered PDFs). Store it outside the server.

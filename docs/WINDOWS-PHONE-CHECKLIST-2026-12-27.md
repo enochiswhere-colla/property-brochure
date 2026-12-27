@@ -1,7 +1,7 @@
-# Windows + real phone proof checklist — Fix list v3.3 item 7
+# Windows + real phone proof checklist — Fix list v3.3 item 7 (historical list; current version is 3.4.0)
 
-Status: **Not tested** on Waleed's Windows PC or real phone from Dean's side.
-Nothing here counts as complete until Waleed's screenshots/judgement.
+Status: **Not tested** on a real Windows PC or phone from this side.
+Nothing here counts as complete until screenshots/judgement from that test.
 
 ## Windows PC (one step at a time, screenshot each)
 1. Install new build over existing (one direct link, SmartScreen More info → Run anyway).

@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.4.0 — 2026-12-27
+- Version truth: every version field now reads 3.4.0 (backend, frontend,
+  desktop shell, browser extension, lockfile root entries, docs examples,
+  user-agent). Historical note: the PC test build was called 3.3.3 while
+  the code said 3.3.0; both are superseded by 3.4.0.
+- Stale screens prevention: `start-windows.bat` and `scripts/run-local.sh`
+  check `frontend/dist/version.txt` (version + source hash) and source
+  timestamps before starting, rebuild the screens when they are stale,
+  and stop with a plain message instead of running stale screens when
+  Node.js is missing. A present, fresh `frontend/dist` needs no Node.
+- No product name: user-facing labels and installer file names now use
+  the plain label "Brochures" (`Brochures-windows-setup.exe` etc.).
+  Internal identifiers that existing installs depend on (the app-data
+  folder name, Linux package name) are kept so updates keep user data.
+
 ## 2.5.0 — 2026-12-23
 - Template replacement (backend): all 15 old themes removed, replaced by
   15 PowerPoint-style gradient designs (minimal-editorial … sidebar-navigator)

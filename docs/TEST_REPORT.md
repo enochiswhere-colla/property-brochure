@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Test Report (repair release, 2026-12-18)
+# Brochures — Test Report (repair release, 2026-12-18)
 
 Supersedes the Release 1 report. Baseline before the extraction repair
 (Phase 1 audit, `docs/REPAIR_AUDIT.md`): **backend 107 passed, frontend

@@ -1,10 +1,10 @@
-# Real Estate Brochure Generator
-## Master Development Instructions (Waleed's spec, 2026-12-18)
+# Brochures
+## Master Development Instructions (original spec, 2026-12-18)
 
-> This file records Waleed's master prompt faithfully in condensed form. His overrides for this build: no phase reports to him, ONE final report at the end; free tools + Hugging Face allowed; questions only if truly blocked. Internal phase exit-criteria checks are kept in `docs/PHASE_REPORTS.md`.
+> This file records the master prompt faithfully in condensed form. The overrides for this build: no phase reports to him, ONE final report at the end; free tools + Hugging Face allowed; questions only if truly blocked. Internal phase exit-criteria checks are kept in `docs/PHASE_REPORTS.md`.
 
 ## Mission
-Build (not describe) a complete, working, installable product "Real Estate Brochure Generator". A real-estate employee: paste listing URL (or supply content another permitted way) → review extracted data → confirm branding changes → pick template → preview/edit → download professional PDF brochure. Usable by a non-technical person on Windows, macOS, Linux, Android, iOS from one codebase. Any reference brochure is a visual-quality benchmark only — never copy branding/text/images/layout.
+Build (not describe) a complete, working, installable product "Brochures". A real-estate employee: paste listing URL (or supply content another permitted way) → review extracted data → confirm branding changes → pick template → preview/edit → download professional PDF brochure. Usable by a non-technical person on Windows, macOS, Linux, Android, iOS from one codebase. Any reference brochure is a visual-quality benchmark only — never copy branding/text/images/layout.
 
 ## Non-negotiables
 1. Real working software. No fake buttons, placeholder screens, mock-as-real, "coming soon" UI.
@@ -16,7 +16,7 @@ Build (not describe) a complete, working, installable product "Real Estate Broch
 7. Never bypass auth/CAPTCHA/paywalls/rate limits/bot protection/robots/terms; never remove watermarks.
 8. Honest impossibility + closest practical alternative.
 9. Maintainable typed modular code, lint/format, README per module.
-10. Progress report format §17 (here: one final report per Waleed's override).
+10. Progress report format §17 (here: one final report per the override above).
 
 ## Platform
 Responsive installable PWA (manifest, maskable icons, standalone, service worker app-shell/fonts/templates cache, thumbnail cache, draft queue). Offline: open, view/search/rename/delete saved brochures, view generated PDFs, edit drafts/profiles/library/settings. Online-only: URL extraction, server PDF, optional AI, QR/map tiles — clear offline banner, disable only those. Custom install prompt (Chromium) + iOS Add-to-Home-Screen steps; honest iOS limits. No wrappers v1; Phase 7 Tauri/Capacitor feasibility report.

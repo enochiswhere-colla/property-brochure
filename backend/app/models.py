@@ -74,6 +74,9 @@ class Property(Base):
     warnings: Mapped[list] = mapped_column(JSON, default=list)
     conflicts: Mapped[list] = mapped_column(JSON, default=list)
     completeness: Mapped[float] = mapped_column(Float, default=0.0)
+    # True once the user drags/reorders photos by hand: label-rank
+    # auto-order must then never reshuffle their order.
+    manual_photo_order: Mapped[bool] = mapped_column(Boolean, default=False)
     extracted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
@@ -91,13 +94,26 @@ class PropertyImage(Base):
     height: Mapped[int] = mapped_column(Integer, default=0)
     bytes: Mapped[int] = mapped_column(Integer, default=0)
     caption: Mapped[str] = mapped_column(String(500), default="")
+    label: Mapped[str] = mapped_column(String(30), default="")  # room label: front/lounge/bedroom/...
     included: Mapped[bool] = mapped_column(Boolean, default=True)
     is_main: Mapped[bool] = mapped_column(Boolean, default=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     warnings: Mapped[list] = mapped_column(JSON, default=list)
     phash: Mapped[str] = mapped_column(String(32), default="")
-    source: Mapped[str] = mapped_column(String(30), default="upload")  # upload|url
+    source: Mapped[str] = mapped_column(String(30), default="upload")  # upload|url|screenshot
     source_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    # --- photo arranging (Agent B PHOTOS) ---
+    room_label: Mapped[str] = mapped_column(String(20), default="other")
+    # front|lounge|bedroom|kitchen|bathroom|floor_plan|other
+    room_label_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    room_label_user_set: Mapped[bool] = mapped_column(Boolean, default=False)
+    blur_score: Mapped[float] = mapped_column(Float, default=0.0)
+    cover_score: Mapped[float] = mapped_column(Float, default=0.0)
+    is_main_user_set: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Screenshot provenance: {screenshot_index,x,y,w,h,screenshot_width,
+    # screenshot_height} in original screenshot pixels ({} otherwise).
+    source_bbox: Mapped[dict] = mapped_column(JSON, default=dict)
+    detection_confidence: Mapped[float] = mapped_column(Float, default=0.0)
     # --- watermark auto-clean (workstream C) ---
     # Originals (file_path/original_path) are NEVER overwritten by cleaning;
     # the cleaned copy lives alongside at cleaned_path.

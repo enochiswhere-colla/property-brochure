@@ -26,6 +26,34 @@ export async function api(path:string,opts:RequestInit={},retry=true):Promise<an
  return ct.includes('application/json')?r.json():r.blob()}
 const CODE_FIX:Record<string,string>={timeout:'errFixConnection',access_restricted:'errFixPaste',not_found:'errFixRefresh',validation:'errFixFields',rate_limited:'errFixWait'};
 export const errToast=(e:any)=>useStore.getState().toast(e?.message||i18n.t('errGeneric'),'err',e?.fix||(e?.code&&CODE_FIX[e.code]?i18n.t(CODE_FIX[e.code]):undefined));
-export async function pollJob(id:string,onProgress?:(j:any)=>void){for(let i=0;i<320;i++){const j=await api('/jobs/'+id);onProgress?.(j);
- if(['done','failed','blocked','cancelled'].includes(j.status)){if(j.status!=='done')throw new ApiError(j.error_message||j.error||j.message||'Job '+j.status,0,j.fix,j.error_code||j.code||j.extraction?.error_code||(j.status==='blocked'?'access_restricted':'failed'),j.extraction||j.result?.extraction);return j}
- await new Promise(r=>setTimeout(r,1500))}throw new ApiError(i18n.t('errTimeout'),0,i18n.t('errFixPaste'),'timeout')}
+export async function pollJob(id:string,onProgress?:(j:any)=>void){for(let i=0;i<640;i++){const j=await api('/jobs/'+id);onProgress?.(j);
+ if(['done','failed','blocked','cancelled'].includes(j.status)){if(j.status!=='done')throw new ApiError(j.error_message||j.error||j.message||'Job '+j.status,0,j.fix,j.status==='cancelled'?'cancelled':(j.error_code||j.code||j.extraction?.error_code||(j.status==='blocked'?'access_restricted':'failed')),j.extraction||j.result?.extraction);return j}
+ // Fast first checks (most jobs finish in seconds), then ease off.
+ await new Promise(r=>setTimeout(r,i<12?700:1500))}throw new ApiError(i18n.t('errTimeout'),0,i18n.t('errFixPaste'),'timeout')}
+
+/** Upload with REAL byte progress (fetch cannot report upload progress;
+ * XHR can). Same auth/error contract as api(). */
+export function uploadWithProgress(path:string,body:FormData,
+  onProgress?:(pct:number)=>void):Promise<any>{
+ return new Promise((resolve,reject)=>{
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST',apiBase()+path);
+  xhr.withCredentials=true;
+  if(accessToken)xhr.setRequestHeader('Authorization','Bearer '+accessToken);
+  if(xhr.upload) xhr.upload.onprogress=(e:any)=>{
+    if(e.lengthComputable&&e.total>0)
+      onProgress?.(Math.min(100,Math.round(e.loaded/e.total*100)))};
+  xhr.onload=()=>{
+   let d:any=null;try{d=JSON.parse(xhr.responseText)}catch{}
+   if(xhr.status>=200&&xhr.status<300){resolve(d);return}
+   const detail=Array.isArray(d?.detail)
+     ?d.detail.map((x:any)=>x?.msg||x?.message||JSON.stringify(x)).join(' ')
+     :d?.detail;
+   reject(new ApiError(detail||`Request failed (${xhr.status})`,
+     xhr.status,d?.fix,d?.code,d?.extraction))};
+  xhr.onerror=()=>reject(new ApiError(i18n.t('errNoServer'),0,
+    getServerUrl()?i18n.t('errFixServerAddress'):i18n.t('errFixConnection')));
+  xhr.ontimeout=()=>reject(new ApiError(i18n.t('errTimeout'),0,
+    i18n.t('errFixConnection'),'timeout'));
+  xhr.timeout=300000;
+  xhr.send(body)})}

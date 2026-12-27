@@ -1,4 +1,4 @@
-// Property Brochure desktop shell.
+// Brochures desktop shell.
 //
 // The real application is the existing web UI + FastAPI backend, frozen by
 // PyInstaller (packaging/build_sidecar.py) into a sidecar named
@@ -212,7 +212,7 @@ fn find_sidecar(paths: &Paths) -> Option<PathBuf> {
 fn show_startup_error(app: &tauri::AppHandle, paths: &Paths, detail: &str) {
     log_line(&paths.log_file, &format!("startup error: {detail}"));
     let message = format!(
-        "Property Brochure could not start.\n\n{detail}\n\n\
+        "Brochures could not start.\n\n{detail}\n\n\
          Please close this window and open the app again. \
          If it keeps happening, send this log file for help:\n{}",
         paths.log_file.display()
@@ -457,7 +457,7 @@ fn main() {
                 Err(e) => {
                     // Without a data directory there is nowhere safe to run;
                     // still fail loudly instead of opening a dead window.
-                    eprintln!("Property Brochure: {e}");
+                    eprintln!("Brochures: {e}");
                     return Err(e.into());
                 }
             };
@@ -471,7 +471,7 @@ fn main() {
                 "main",
                 WebviewUrl::App(PathBuf::from("index.html")),
             )
-            .title("Property Brochure")
+            .title("Brochures")
             .inner_size(1280.0, 860.0)
             .min_inner_size(960.0, 640.0)
             .center()
@@ -488,7 +488,7 @@ fn main() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("failed to build Property Brochure desktop shell");
+        .expect("failed to build Brochures desktop shell");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {

@@ -1,18 +1,18 @@
 # Installable app — install & share instructions (Stage 1)
 
-Property Brochure now installs like a normal app. No Python, no Node.js,
+Brochures now installs like a normal app. No Python, no Node.js,
 no terminal, no manual setup for the person receiving it. All features
-are exactly the same as v3.0.
+are the same as in the source version (3.4.0).
 
 ## Which file for which device
 
 | Device | File |
 |---|---|
-| Windows PC | `PropertyBrochure-windows-setup.exe` |
-| Mac (Intel) | `PropertyBrochure-macos-intel.dmg` |
-| Mac (Apple Silicon M1/M2/M3/M4) | `PropertyBrochure-macos-apple-silicon.dmg` |
-| Linux | `PropertyBrochure-linux.AppImage` or `PropertyBrochure-linux.deb` |
-| Android phone | `PropertyBrochure-android.apk` (connects to the PC app) |
+| Windows PC | `Brochures-windows-setup.exe` |
+| Mac (Intel) | `Brochures-macos-intel.dmg` |
+| Mac (Apple Silicon M1/M2/M3/M4) | `Brochures-macos-apple-silicon.dmg` |
+| Linux | `Brochures-linux.AppImage` or `Brochures-linux.deb` |
+| Android phone | `Brochures-android.apk` (connects to the PC app) |
 | iPhone | No file — Add to Home Screen from Safari (steps below) |
 
 The download page (`download-page/index.html`) detects the visitor's
@@ -26,13 +26,13 @@ Windows Settings → Apps. Because this first release is unsigned, Windows
 SmartScreen may say "Windows protected your PC" → click **More info** →
 **Run anyway**. Allow the firewall prompt so the phone can connect.
 
-**Mac:** open the .dmg, drag Property Brochure to Applications. First
+**Mac:** open the .dmg, drag Brochures to Applications. First
 open: right-click the app → **Open** → **Open** (unsigned first release;
 Apple's paid notarization was not used, keeping cost $0).
 
 **Linux AppImage:** right-click → Properties → Allow executing, then
 double-click. **Linux .deb:** double-click, or
-`sudo apt install ./PropertyBrochure-linux.deb`.
+`sudo apt install ./Brochures-linux.deb`.
 
 **Android:** copy the .apk to the phone and tap it (allow "install from
 this source" if asked). **Important:** the original signing key is
@@ -49,7 +49,9 @@ PC on; full offline behaviour would need paid HTTPS hosting.
 ## Your data
 
 Accounts, company profile, photos and brochures live in the OS app-data
-folder (`PropertyBrochure/data`), separate from the app itself.
+folder (`PropertyBrochure/data` — that folder name is kept from
+older versions so updates never lose existing data), separate from
+the app itself.
 Updating or reinstalling the app never deletes them. If an old
 zip-version `data` folder is found on first run, it is copied in
 (original kept). No secret keys are inside the installer; each install
@@ -67,7 +69,7 @@ inside), so share by link/USB rather than chat attachment where possible.
 - Linux AppImage/deb: `python packaging/build_linux.py`
 - Windows/macOS/Linux/Android installers: GitHub Actions
   `.github/workflows/build-installers.yml` (manual run, or tag `v*`
-  builds a release with only the `PropertyBrochure-*` installer files).
+  builds a release with only the `Brochures-*` installer files).
   The Android job builds the same test-signed APK described above.
   PyInstaller cannot cross-compile, so each OS builds its own sidecar
   on GitHub's free machines. One-time setup: push this repo to GitHub

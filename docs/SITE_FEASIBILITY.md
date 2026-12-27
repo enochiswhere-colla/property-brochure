@@ -1,4 +1,4 @@
-# Real Estate Brochure Generator — Listing Site Feasibility
+# Brochures — Listing Site Feasibility
 
 Checked **2026-12-18**. Method, deliberately minimal and polite: one
 `robots.txt` fetch per site and one homepage `HEAD` request per site, with an

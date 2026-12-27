@@ -204,8 +204,25 @@ def _labelled_first_amount(value, line):
     return sub
 
 
+_FINANCE_LINE_RE = re.compile(
+    r"\b(home\s+loan|mortgage|loan\s+(amount|calculator)|down\s*payment|"
+    r"monthly\s+(payment|instalment|installment)|emi|instalment|"
+    r"installment|booking\s+(amount|price)|maintenance|service\s+charge)\b",
+    re.I)
+
+
 def parse_price(text):
     t = normalize_digits(text or "")
+    # Finance-widget amounts (home-loan monthly payment, down payment,
+    # loan amount, EMI, maintenance) are never the listing price. Drop
+    # those lines before scanning, unless the line is itself the
+    # labelled price/demand/rent line.
+    if "\n" in t:
+        t = "\n".join(
+            line for line in t.splitlines()
+            if not _FINANCE_LINE_RE.search(line)
+            or re.match(r"\s*(?:[-•*]\s*)?(price|demand|rent|asking price|قیمت|کرایہ)\b",
+                        line, re.I))
     # Price range ("PKR 1.2 - 1.5 Crore", "85 to 90 lakh"): keep the stated
     # lower bound as the amount and report the upper bound, never average.
     rm = re.search(NUMC + r"\s*(?:-|–|to)\s*" + NUMC + r"\s*(crore|cr|lakh|lac|کروڑ|لاکھ)\b", t, re.I)
@@ -992,10 +1009,31 @@ def _core_for(fields: dict) -> list:
         return [k for k in CORE if k not in ("bedrooms", "bathrooms")]
     return CORE
 
-def completeness(fields: dict) -> float:
+def completeness(fields: dict, conflicts=None, photos_count=None,
+                 photos_failed=False) -> float:
+    """Honest completeness: 100% only when every core field is present,
+    no value conflicts, and (when photo state is known) at least one
+    photo arrived and none failed. A conflicted core field counts
+    half; photos count as one more core item when their state is
+    known, so a listing with no photos can never claim 100%."""
     core = _core_for(fields)
     have = sum(1 for k in core if fields.get(k, {}).get("value") not in (None, ""))
-    return round(have / len(core), 2)
+    total = len(core)
+    if photos_count is not None:
+        total += 1
+        if photos_count:
+            have += 1
+    conflicted = {str(c.get("field")) for c in (conflicts or [])
+                  if isinstance(c, dict) and c.get("field") in core}
+    have -= 0.5 * len(conflicted)
+    score = max(0.0, have) / total if total else 0.0
+    if photos_failed:
+        # Some photos could not be brought in: complete-looking fields
+        # must not hide that.
+        score = min(score, 0.94)
+    if conflicted or (photos_count is not None and not photos_count):
+        score = min(score, 0.99)
+    return round(score, 2)
 
 def missing_fields(fields: dict) -> list:
     return [k for k in _core_for(fields) if (fields or {}).get(k, {}).get("value") in (None, "")]

@@ -1,0 +1,37 @@
+{
+  "action": {
+    "default_icon": {
+      "128": "icons/icon128.png",
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    },
+    "default_popup": "src/popup.html",
+    "default_title": "Send page to Brochures"
+  },
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "description": "One click on a listing page you opened: sends its details and real photos to the Brochures app on this computer (127.0.0.1:8000). Asks permission for each listing site before copying its photos. No app password or token is stored in the extension.",
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "icons": {
+    "128": "icons/icon128.png",
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png"
+  },
+  "manifest_version": 3,
+  "minimum_chrome_version": "109",
+  "name": "Send page to Brochures",
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "version": "3.4.0"
+}
