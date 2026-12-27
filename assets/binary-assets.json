@@ -317,105 +317,105 @@
   },
   {
    "path": "templates/thumbs/bold-poster.png",
-   "sha256": "05f1e45a0593e798573af0f4f77022480c175c9944409930a1cd0ab0d5dee279",
+   "sha256": "a2da4c7810a9b5c2a21d7f408d60805a6fbeb977c908b4090df94cb3be15f011",
    "parts": [
     "assets/parts/templates__thumbs__bold-poster.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/cinematic-fullbleed.png",
-   "sha256": "e1f453833324031dcabd41608f072f52335e24145762d0e93bae91e180e805f3",
+   "sha256": "8bd8581052a289075f31f4674ba7b8accdfce59a4448849866d5f91ea1cd79d8",
    "parts": [
     "assets/parts/templates__thumbs__cinematic-fullbleed.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/corporate-grid.png",
-   "sha256": "00e9d11f19bde2d825bd56477017c25839ad35d993bfca329b8ac4b251fe2938",
+   "sha256": "b2ea78c9e022c8797779ce361f10628851501978fa8a0d1aa759e34538c2a290",
    "parts": [
     "assets/parts/templates__thumbs__corporate-grid.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/dark-tech.png",
-   "sha256": "e1ff57fc674a84189adaa832d4031a19c90d552f61c7db0ba7cc61743e11d75a",
+   "sha256": "dc5acf8bfef2f61a21309dbd8c1f01926d0076915825ec31f676d86c6638abe1",
    "parts": [
     "assets/parts/templates__thumbs__dark-tech.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/infographic-flow.png",
-   "sha256": "e9148c5a617d095e8b3f8face1564888d10363f56724acba0f487c3aeda195b7",
+   "sha256": "12ca1c66f277d2300db61708f24065882fcb1c0c79b2eb5b31cf9bc8c4d4d70a",
    "parts": [
     "assets/parts/templates__thumbs__infographic-flow.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/luxury-classic.png",
-   "sha256": "28038b15e71f209732f594e6641d3226241dfe2a9e475a6f66faf85f3040f141",
+   "sha256": "84789c93e20a6ff1e4e231fd188d2979b58a08328ec2ab036cf7027d841bfe39",
    "parts": [
     "assets/parts/templates__thumbs__luxury-classic.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/magazine-asymmetric.png",
-   "sha256": "bd7453ed157527b7351bd9331058ece82f4a3a57a07b98a2243e74bab34e4d85",
+   "sha256": "2d1a79c17ed92a26c02d68c87b5a63175ab52e7c94965e7fd0d78d1584297437",
    "parts": [
     "assets/parts/templates__thumbs__magazine-asymmetric.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/minimal-editorial.png",
-   "sha256": "82f0d78a38767d0c48facabe05c9384f4db94d134a44045a63d3c19884d99978",
+   "sha256": "aebd5da4d05fb89f5c7ed8661ec587c87d4505bd4fdebedf1d7a095d77a842bf",
    "parts": [
     "assets/parts/templates__thumbs__minimal-editorial.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/neo-brutalist.png",
-   "sha256": "9150fd3acc479d37699e70eab6b8d98cdbe8f50a13bf86381003556f0b1c10d6",
+   "sha256": "4aded6e5238ac12966c88c7142b8e5ab259032636db65906d54fc40c8afec387",
    "parts": [
     "assets/parts/templates__thumbs__neo-brutalist.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/organic-handmade.png",
-   "sha256": "ca9246378011fb97b961c5fcc3d0ce9986b0ea163f8da481300923276db6203a",
+   "sha256": "7ba10b8573ca601f0cd7ab5c669370399302d8d5e6eec9fb04cfc60023414757",
    "parts": [
     "assets/parts/templates__thumbs__organic-handmade.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/retro-geometric.png",
-   "sha256": "67f226a2d797b34b9a5065906b6c563347448f19d66d8f95c8e6634b1888a7f1",
+   "sha256": "451fabd00f881447245a6303103dd3cb0cba64815be4ac1e66bc92ad2cb6b4c3",
    "parts": [
     "assets/parts/templates__thumbs__retro-geometric.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/sidebar-navigator.png",
-   "sha256": "09015168d01a8f3bc2c2944f8266710fb28716d9d2d7219d88dd1f0abd68913c",
+   "sha256": "03e4516d7e04c6622759feefaf5b24da6944ced4ff24b397d62f899e571da1aa",
    "parts": [
     "assets/parts/templates__thumbs__sidebar-navigator.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/soft-rounded.png",
-   "sha256": "176a1f237f14e162cb39d761644577a9b076966fd00563ed27c8d4c80fd7472c",
+   "sha256": "a43f027caaa60baf7f291f7ba48a79947507ff3863594387dbe5bbd006da1b9a",
    "parts": [
     "assets/parts/templates__thumbs__soft-rounded.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/split-screen.png",
-   "sha256": "07d508cfa1009868d3314a5a6d84f5c8e93b1dbb6a21dacc702e4f7f64706935",
+   "sha256": "76ddc7cdc566026eb63c0b6a8f299e4adde4edec0e9b268d9cb414add2b723db",
    "parts": [
     "assets/parts/templates__thumbs__split-screen.png.b64"
    ]
   },
   {
    "path": "templates/thumbs/swiss-grid.png",
-   "sha256": "e698c7ba1817c492c5e2cee5cf7a0aefaaff44326de58ce904190b718f547fcf",
+   "sha256": "319d67d91099cc3d4a8578af8449439816d2c0d77dfd6747b4250103b16b339f",
    "parts": [
     "assets/parts/templates__thumbs__swiss-grid.png.b64"
    ]
