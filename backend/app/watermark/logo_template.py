@@ -2548,6 +2548,20 @@ def remove_logo(image: ImageLike, logo: Union[LogoTemplate, ImageLike],
     verified_clean = bool(remnant_frac <= 0.06
                           and damage_info.get("damage_gate_pass", True)) \
         if result.found else None
+    if verified_clean and auto_area > 0:
+        # The remnant/damage checks above judge only the exact-logo
+        # zone. When the general detector added a second mark, that
+        # area must verify too, or a surviving banner/text mark
+        # would ride along under a verified-clean verdict.
+        try:
+            _extra_score, _extra_remnant, _extra_info = \
+                core.remnant_score(cleaned, mask)
+            _full_damage = core._damage_metrics(bgr, cleaned, mask)
+            if _extra_score > core.REMNANT_THRESHOLD or \
+                    not _full_damage.get("damage_gate_pass", True):
+                verified_clean = False
+        except Exception:
+            verified_clean = False
     label = f"logo+{method}" if result.found else method
     return cleaned, {"detected": True,
                      "confidence": round(float(confidence), 3),

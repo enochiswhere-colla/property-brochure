@@ -39,9 +39,21 @@ def _load_secret() -> str:
             if _secret_is_usable(val): return val
         import secrets as _secrets
         val = _secrets.token_hex(32)
-        secret_file.write_text(val)
-        try: os.chmod(secret_file, 0o600)
-        except Exception: pass
+        # Atomic create: two processes starting together must not each
+        # generate (and overwrite) a different secret, or tokens signed
+        # by one are rejected by the other. Loser reads the winner's.
+        try:
+            fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            existing = secret_file.read_text().strip()
+            if _secret_is_usable(existing):
+                return existing
+            secret_file.write_text(val)  # existing value unusable: replace
+            try: os.chmod(secret_file, 0o600)
+            except Exception: pass
+            return val
+        with os.fdopen(fd, "w") as f:
+            f.write(val)
         return val
     except Exception:
         import secrets as _secrets
@@ -60,7 +72,9 @@ USER_AGENT = "Mozilla/5.0 (compatible; PropertyBrochure/3.1; +self-hosted)"
 ACCESS_TTL_MIN = int(os.environ.get("BROCHURE_ACCESS_TTL_MIN", "30"))
 REFRESH_TTL_DAYS = int(os.environ.get("BROCHURE_REFRESH_TTL_DAYS", "14"))
 MAX_IMAGE_BYTES = int(os.environ.get("BROCHURE_MAX_IMAGE_MB", "15")) * 1024 * 1024
-MAX_UPLOAD_BYTES = int(os.environ.get("BROCHURE_MAX_UPLOAD_MB", "10")) * 1024 * 1024
+# Saved listing pages (.mhtml with embedded photos) routinely exceed
+# 10 MB; 64 MB default so a complete saved page is not rejected.
+MAX_UPLOAD_BYTES = int(os.environ.get("BROCHURE_MAX_UPLOAD_MB", "64")) * 1024 * 1024
 SMTP_HOST = os.environ.get("SMTP_HOST", "")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")

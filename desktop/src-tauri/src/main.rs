@@ -68,6 +68,7 @@ struct Paths {
     frontend_dist: PathBuf,
     templates_dir: PathBuf,
     browsers_dir: PathBuf,
+    models_dir: PathBuf,
 }
 
 fn log_line(log_file: &Path, message: &str) {
@@ -108,6 +109,7 @@ fn resolve_paths(app: &tauri::AppHandle) -> Result<Paths, String> {
     let mut frontend_dist = resource_dir.join("frontend").join("dist");
     let mut templates_dir = resource_dir.join("templates");
     let mut browsers_dir = resource_dir.join("browsers");
+    let mut models_dir = resource_dir.join("models");
     if !frontend_dist.join("index.html").exists() {
         if let Some(repo_root) = find_repo_root() {
             frontend_dist = repo_root.join("frontend").join("dist");
@@ -119,6 +121,11 @@ fn resolve_paths(app: &tauri::AppHandle) -> Result<Paths, String> {
                 .join("chromium");
             if staged.is_dir() {
                 browsers_dir = staged;
+            }
+            // Dev layout: models fetched by packaging/fetch_models.py.
+            let dev_models = repo_root.join("packaging").join("models");
+            if !models_dir.is_dir() && dev_models.is_dir() {
+                models_dir = dev_models;
             }
         }
     }
@@ -132,6 +139,7 @@ fn resolve_paths(app: &tauri::AppHandle) -> Result<Paths, String> {
         frontend_dist,
         templates_dir,
         browsers_dir,
+        models_dir,
     })
 }
 
@@ -265,7 +273,14 @@ fn wait_for_sidecar(app: tauri::AppHandle, paths: Arc<Paths>, ready: Arc<AtomicB
         if let Ok(text) = fs::read_to_string(&paths.ready_file) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(port) = value.get("port").and_then(|p| p.as_u64()) {
-                    let port = port as u16;
+                    // Reject out-of-range ports instead of truncating
+                    // (70000 as u16 would navigate to a different
+                    // local service than the sidecar reported).
+                    let port = if (1..=u16::MAX as u64).contains(&port) {
+                        port as u16
+                    } else {
+                        0
+                    };
                     if port != 0 && health_ok(port) {
                         let url = format!("http://127.0.0.1:{port}");
                         log_line(&paths.log_file, &format!("sidecar ready at {url}"));
@@ -358,6 +373,8 @@ fn spawn_sidecar(app: &tauri::AppHandle, paths: Arc<Paths>) {
         .env("BROCHURE_TEMPLATES_DIR", &paths.templates_dir)
         .env("BROCHURE_FRONTEND_DIST", &paths.frontend_dist)
         .env("PLAYWRIGHT_BROWSERS_PATH", &paths.browsers_dir)
+        .env("BROCHURE_RESOURCE_DIR", &paths.resource_dir)
+        .env("BROCHURE_BUNDLED_MODEL_DIR", &paths.models_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

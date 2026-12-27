@@ -1,4 +1,4 @@
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {useNavigate} from 'react-router-dom';
 import {useQuery, useQueryClient} from '@tanstack/react-query';
 import {useTranslation} from 'react-i18next';
@@ -10,6 +10,7 @@ import {emptyProfile, normalizeTemplates, profileCompleteness, DEFAULT_TEMPLATE_
 import {Mark, Skeleton} from '../components/ui';
 import {PropertyLinkBox, TemplatePicker, type LinkAlternative} from '../components/setup';
 import {AuthImg} from '../components/authimg';
+import {applyLang} from '../lib/i18n';
 
 export type SetupCallbacks = {
   onSaveProfile: (profile: any) => Promise<any>;
@@ -50,6 +51,10 @@ export function SetupWizardView({
   const [logoFile, setLogoFile] = useState<File | null>(null);
   const [logoPreview, setLogoPreview] = useState('');
   const [nameError, setNameError] = useState('');
+  const [fieldError, setFieldError] = useState('');
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const prevStepRef = useRef(0);
+  useEffect(() => { if (prevStepRef.current === step) return; prevStepRef.current = step; window.scrollTo({top: 0}); headingRef.current?.focus({preventScroll: true}); }, [step]);
   const [busy, setBusy] = useState(false);
   const [savedProfile, setSavedProfile] = useState<any>(initialProfile?.id ? initialProfile : null);
 
@@ -94,6 +99,9 @@ export function SetupWizardView({
 
   const nextFromCompany = async () => {
     if (!(f.name || '').trim()) { setNameError(t('companyNameRequired')); return; }
+    if (f.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.email)) { setFieldError(t('invalidEmail')); return; }
+    if (f.website && !/^(https?:\/\/)?[\w-]+(\.[\w-]+)+/.test(f.website)) { setFieldError(t('invalidWebsite')); return; }
+    setFieldError('');
     setNameError('');
     setBusy(true);
     try { await save(); toast(t('setupSaved'), 'ok'); setStep(1); }
@@ -116,8 +124,12 @@ export function SetupWizardView({
     <main className="min-h-dvh p-4 sm:p-6">
       <div className="max-w-3xl mx-auto">
         <div className="flex items-center gap-3 mb-2"><Mark size={44} />
+          <span className="ms-auto flex gap-1" role="group" aria-label="Language / زبان">
+            <button type="button" aria-pressed={lang === 'en'} className={(lang === 'en' ? 'btn' : 'btn2') + ' !px-2.5 !py-1.5 text-sm'} onClick={() => { useStore.setState({lang: 'en'}); applyLang('en'); }}>EN</button>
+            <button type="button" aria-pressed={lang === 'ur'} className={(lang === 'ur' ? 'btn' : 'btn2') + ' !px-2.5 !py-1.5 text-sm'} aria-label="اردو" onClick={() => { useStore.setState({lang: 'ur'}); applyLang('ur'); }}>اردو</button>
+          </span>
           <div>
-            <h1 className="text-2xl font-extrabold">{t('setupWelcome')}</h1>
+            <h1 ref={headingRef} tabIndex={-1} className="text-2xl font-extrabold">{t('setupWelcome')}</h1>
             <p className="text-sm text-slate-500 dark:text-slate-400">{t('setupIntro')}</p>
           </div>
         </div>
@@ -153,6 +165,7 @@ export function SetupWizardView({
                     <input type="file" accept="image/*" className="sr-only" aria-label={t('logo')}
                       onChange={(e) => {
                         const file = e.target.files?.[0];
+                        e.target.value = '';
                         if (!file) return;
                         setLogoFile(file);
                         setLogoPreview(URL.createObjectURL(file));
@@ -167,6 +180,7 @@ export function SetupWizardView({
                   value={f.name || ''} aria-invalid={!!nameError}
                   onChange={(e) => { up('name', e.target.value); setNameError(''); }} />
                 {nameError && <p className="text-red-600 text-sm mt-1" role="alert">{nameError}</p>}
+                {fieldError && <p className="text-red-600 text-sm mt-1" role="alert">{fieldError}</p>}
               </div>
               <div className="grid sm:grid-cols-2 gap-4">
                 <div><label className="label" htmlFor="setup-tagline">{t('tagline')} {optional}</label>
@@ -191,7 +205,7 @@ export function SetupWizardView({
               </div>
               <fieldset>
                 <legend className="label">{t('brandColors')} {optional}</legend>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-3">
                   {(['primary', 'secondary', 'accent'] as const).map((k) => (
                     <label key={k} className="text-sm font-semibold">{t(k)}
                       <input type="color" aria-label={t(k)} className="input !p-1 h-12 mt-1"
@@ -277,6 +291,7 @@ export function SetupWizardView({
 
 /** Container: loads the existing profile + templates, wires real API calls. */
 export function SetupPage() {
+  const {t} = useTranslation();
   const nav = useNavigate();
   const qc = useQueryClient();
   const org = useStore((s) => s.org);
@@ -293,6 +308,17 @@ export function SetupPage() {
     nav(to);
   };
 
+  if (profilesQ.isLoading) {
+    return (<main className="min-h-dvh p-4 sm:p-6" role="status" aria-label={t('loading')}>
+      <div className="max-w-3xl mx-auto space-y-3"><Skeleton h={70} /><Skeleton h={380} /></div></main>);
+  }
+  if (profilesQ.isError) {
+    return (<main className="min-h-dvh grid place-items-center p-4">
+      <div className="card max-w-md w-full text-center" role="alert">
+        <p className="font-bold">{t('couldNotLoad')}</p>
+        <button className="btn2 mt-3" onClick={() => profilesQ.refetch()}>{t('retry')}</button>
+      </div></main>);
+  }
   return (
     <SetupWizardView
       key={existing?.id || 'new'}

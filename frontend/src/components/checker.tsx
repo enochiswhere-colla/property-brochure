@@ -17,8 +17,9 @@ import {AuthImg} from './authimg';
 // JSON {candidate_id}) returning {image, match_confidence} and a 422
 // with code low_match when the photo does not match; PATCH
 // /images/{id} {enhanced}. Where the server does not support an action
-// yet (404/405, or the field missing from the reply) the UI says so
-// plainly and changes nothing — no fake buttons.
+// yet (404/405, or the field missing from the reply) the panel hides
+// itself instead of showing a dead feature — no fake buttons, and no
+// "not available on this server" panels.
 // "Teach this logo": remove-teaching uses the existing old-logo
 // template endpoint (POST /watermark/old-logo/extract with image_id);
 // keep-teaching tries PATCH {wm_class:'own_branding'} and falls back
@@ -125,9 +126,9 @@ export function CheckerSection({images, lang, filter, onFilter, enhance, onEnhan
         </p>
       )}
 
-      <div className="flex flex-wrap gap-2 mt-3" role="tablist" aria-label={t('checkerTitle')}>
+      <div className="flex flex-wrap gap-2 mt-3" role="group" aria-label={t('checkerTitle')}>
         {tabs.map(([k, label]) => (
-          <button key={k} type="button" role="tab" aria-selected={filter === k}
+          <button key={k} type="button" aria-pressed={filter === k}
             className={filter === k ? 'btn !px-3' : 'btn2 !px-3'} onClick={() => onFilter(k)}>
             {t(label)} ({fmtNum(fc[k], lang)})
           </button>
@@ -205,6 +206,7 @@ export function ReplaceOriginalPanel({img, lang, onImageChange}: {
     send(fd);
   };
 
+  if (phase === 'unavailable') return null; // dead on this server: hide, don't advertise
   if (!s.needsReplacement && phase === 'idle') return null;
   return (
     <div className="mt-3 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 p-3" data-testid="replace-panel">
@@ -224,9 +226,6 @@ export function ReplaceOriginalPanel({img, lang, onImageChange}: {
       )}
       {phase === 'low' && (
         <p className="text-sm font-semibold text-amber-700 dark:text-amber-300 mt-2" role="alert">{t('replaceLowMatch')}</p>
-      )}
-      {phase === 'unavailable' && (
-        <p className="text-sm text-amber-700 dark:text-amber-300 mt-2" role="alert">{t('replaceUnavailable')}</p>
       )}
       {phase !== 'done' && (
         <div className="flex flex-wrap gap-2 mt-2">
@@ -257,6 +256,7 @@ export function TeachLogoPanel({img, onImageChange}: {
   const s = deriveCheckerState(img);
   const [busy, setBusy] = useState('');
   const [note, setNote] = useState('');
+  const [hidden, setHidden] = useState(false);
 
   const teachRemove = async () => {
     setBusy('remove'); setNote('');
@@ -265,7 +265,8 @@ export function TeachLogoPanel({img, onImageChange}: {
       await api('/watermark/old-logo/extract', {method: 'POST', body: fd});
       setNote(t('teachRemoveDone'));
     } catch (e: any) {
-      if (e?.status === 422 || e?.code === 'logo_not_found') setNote(t('teachFailed'));
+      if (isMissing(e)) setHidden(true);
+      else if (e?.status === 422 || e?.code === 'logo_not_found') setNote(t('teachFailed'));
       else errToast(e);
     } finally { setBusy(''); }
   };
@@ -279,7 +280,9 @@ export function TeachLogoPanel({img, onImageChange}: {
       if (merged.wm_class === 'own_branding') {
         onImageChange(merged); setNote(t('teachKeepDone'));
       } else {
-        // Server cannot store keep-marks yet: mark honestly on-device.
+        // Server cannot store keep-marks: keep the local mark for this
+        // brochure and hide the panel instead of advertising a dead
+        // server feature.
         onImageChange({...img, wm_class: 'own_branding'});
         setNote(t('teachKeepLocal'));
       }
@@ -291,6 +294,7 @@ export function TeachLogoPanel({img, onImageChange}: {
     } finally { setBusy(''); }
   };
 
+  if (hidden) return null;
   if (!(s.watermarked || s.wmClass === 'uncertain' || s.status === 'manual_review')) return null;
   return (
     <div className="mt-3 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 p-3" data-testid="teach-panel">

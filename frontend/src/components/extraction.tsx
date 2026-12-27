@@ -5,7 +5,8 @@ import {useStore} from '../lib/store';
 import {fmtNum} from '../lib/utils';
 import {
   buildBookmarkletCode, parseCapture, FAILURE_STATUSES,
-  type Capture, type ExtractionMeta,
+  fieldCheckState, normalizePhotoFailures, photoFailureReasonKey,
+  type Capture, type ExtractionMeta, type PhotoFailure,
 } from '../lib/repair';
 
 export type AlternativeKind = 'paste' | 'upload' | 'manual' | 'bookmarklet' | 'screenshot';
@@ -131,7 +132,7 @@ export function CaptureImport({onImport, busy = false}: {
     try { setCapture(parseCapture(input)); setError(''); }
     catch (e: any) { setCapture(null); setError(t(e?.message === 'captureEmpty' ? 'captureEmpty' : 'captureInvalidJson')); }
   };
-  const readFile = async (f?: File | null) => { if (f) accept(await f.text()); };
+  const readFile = async (f?: File | null) => { if (!f) return; try { accept(await f.text()); } catch { setError(t('captureInvalidJson')); } };
 
   return (
     <div className="mt-5 pt-5 border-t border-slate-200 dark:border-slate-700">
@@ -202,6 +203,8 @@ export function BookmarkletPanel({onImport, busy = false, appOrigin}: {
     failed: t('bookmarkletBannerFailed'),
     close: t('bookmarkletBannerClose'),
     already: t('bookmarkletBannerAlready'),
+    photos: t('bookmarkletBannerPhotos'),
+    sentPhotosFailed: t('bookmarkletBannerPhotosFailed'),
   });
   const dragRef = useRef<HTMLAnchorElement>(null);
   const codeRef = useRef<HTMLTextAreaElement>(null);
@@ -211,7 +214,7 @@ export function BookmarkletPanel({onImport, busy = false, appOrigin}: {
 
   const copy = async () => {
     try { await navigator.clipboard.writeText(code); toast(t('bookmarkletCopied'), 'ok'); }
-    catch { codeRef.current?.select(); document.execCommand?.('copy'); toast(t('bookmarkletCopied'), 'ok'); }
+    catch { codeRef.current?.select(); const ok = document.execCommand?.('copy'); toast(ok ? t('bookmarkletCopied') : t('copyFailed'), ok ? 'ok' : 'err'); }
   };
 
   return (
@@ -242,6 +245,131 @@ export function BookmarkletPanel({onImport, busy = false, appOrigin}: {
         className="input !text-xs break-all" value={code}
         onFocus={(e) => e.target.select()} />
       <CaptureImport onImport={onImport} busy={busy} />
+    </div>
+  );
+}
+
+export type ImportFixKind = 'missing' | 'conflicts' | 'check' | 'photos' | 'warnings';
+
+/** Step 2 top summary (friend prompt 2026-12-26): what was brought in —
+ * details found, missing count, photos saved, photos failed with plain
+ * reasons — and only real problems, grouped, one fix button each.
+ * Nothing is invented: counts come from the extraction metadata, the
+ * saved property and the capture's photo_failures. */
+export function ImportSummary({meta, property, photoFailures, onFix}: {
+  meta?: ExtractionMeta | null;
+  property?: any;
+  photoFailures?: PhotoFailure[];
+  onFix?: (kind: ImportFixKind) => void;
+}) {
+  const {t} = useTranslation();
+  const lang = useStore((s) => s.lang);
+  const num = (n: number) => fmtNum(n, lang);
+  const fields = property?.fields || {};
+  const filledCount = Object.values(fields)
+    .filter((f: any) => String(f?.value ?? '').trim() !== '').length;
+  const detailsFound = meta?.fields_count ?? filledCount;
+  const stillEmpty = (name: string) =>
+    String(fields[name]?.value ?? '').trim() === '';
+  const missing = (meta?.missing || []).filter(stillEmpty);
+  const conflicts = (meta?.conflicts || property?.conflicts || [])
+    .filter((c: any) => c && typeof c === 'object' && c.field);
+  const conflictFields = new Set(conflicts.map((c: any) => String(c.field)));
+  const checkCount = Object.entries(fields)
+    .filter(([name, f]) => !conflictFields.has(name)
+      && fieldCheckState(f) === 'check').length;
+  const photosSaved = Array.isArray(property?.images)
+    ? property.images.length : (meta?.photos_count || 0);
+  const failuresByUrl = new Map<string, PhotoFailure>();
+  for (const f of [...normalizePhotoFailures(meta?.photo_failures),
+    ...normalizePhotoFailures(photoFailures)]) {
+    if (!failuresByUrl.has(f.url)) failuresByUrl.set(f.url, f);
+  }
+  const failures = [...failuresByUrl.values()];
+  const reasons = [...new Set(failures.map((f) => {
+    const key = photoFailureReasonKey(f.reason);
+    return key === 'photoReasonOther'
+      ? t(key, {reason: f.reason.replace(/_/g, ' ')}) : t(key);
+  }))];
+  // Warnings that merely repeat a group below are not shown twice.
+  const warnings = [...new Set([...(meta?.warnings || []),
+    ...(property?.warnings || [])].map(String))].filter((w) => {
+    if (conflicts.length && /conflict/i.test(w)) return false;
+    if (failures.length && /photo/i.test(w)
+      && /(could not|failed|skipped|missing)/i.test(w)) return false;
+    return w.trim() !== '';
+  });
+
+  const problems: {kind: ImportFixKind; text: string; fix: string}[] = [];
+  if (conflicts.length) {
+    problems.push({kind: 'conflicts',
+      text: t('importProblemConflicts', {count: num(conflicts.length)}),
+      fix: t('importFixConflicts')});
+  }
+  if (missing.length) {
+    problems.push({kind: 'missing',
+      text: t('importProblemMissing', {
+        fields: missing.map((f) => FIELD_LABEL_KEY[f]
+          ? t(FIELD_LABEL_KEY[f]) : f.replace(/_/g, ' ')).join(', ')}),
+      fix: t('importFixMissing')});
+  }
+  if (checkCount) {
+    problems.push({kind: 'check',
+      text: t('importProblemCheck', {count: num(checkCount)}),
+      fix: t('importFixCheck')});
+  }
+  if (failures.length) {
+    problems.push({kind: 'photos',
+      text: t('importProblemPhotos', {
+        count: num(failures.length), reasons: reasons.join('; ')}),
+      fix: t('importFixPhotos')});
+  }
+  if (warnings.length) {
+    problems.push({kind: 'warnings',
+      text: t('importProblemWarnings', {warning: warnings.join(' ')}),
+      fix: t('importFixWarnings')});
+  }
+
+  return (
+    <div className="card" role="status" aria-label={t('importSummaryTitle')}
+      data-testid="import-summary">
+      <p className="font-extrabold text-lg">{t('importSummaryTitle')}</p>
+      <ul className="flex flex-wrap gap-2 mt-2.5 text-sm font-semibold">
+        <li className="badge bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100 !py-1.5 !px-3">
+          {t('importDetailsFound', {count: num(detailsFound)})}
+        </li>
+        <li className={`badge !py-1.5 !px-3 ${missing.length
+          ? 'bg-amber-100 text-amber-900 dark:bg-amber-900 dark:text-amber-100'
+          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100'}`}>
+          {t('importMissing', {count: num(missing.length)})}
+        </li>
+        <li className="badge bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-100 !py-1.5 !px-3">
+          {t('importPhotosSaved', {count: num(photosSaved)})}
+        </li>
+        {failures.length > 0 && (
+          <li className="badge bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-100 !py-1.5 !px-3">
+            {t('importPhotosFailed', {count: num(failures.length)})}
+          </li>
+        )}
+      </ul>
+      {problems.length === 0 ? (
+        <p className="rounded-xl bg-emerald-50 dark:bg-emerald-900/30 p-3 text-sm mt-3 font-semibold">
+          {t('importAllGood')}
+        </p>
+      ) : (
+        <ul className="space-y-2 mt-3">
+          {problems.map((p) => (
+            <li key={p.kind}
+              className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-900/30 p-3">
+              <span className="text-sm font-semibold flex-1">{p.text}</span>
+              {onFix && (
+                <button type="button" className="btn2 shrink-0"
+                  onClick={() => onFix(p.kind)}>{p.fix}</button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

@@ -50,8 +50,16 @@ def process_image(data: bytes, dest_dir: Path, stem: str) -> dict:
         _orig.save(orig_path, "JPEG", quality=88, optimize=True)
     else:
         _orig.save(orig_path)
-    # Re-save without EXIF => GPS/camera metadata stripped from working copies/exports
-    work = img.convert("RGB")
+    # Re-save without EXIF => GPS/camera metadata stripped from working copies/exports.
+    # Transparency composites onto white: a bare convert("RGB") drops the
+    # alpha channel, turning transparent pixels black (palette PNG) or
+    # leaking their hidden RGB colour (RGBA) into the brochure photo.
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        work = Image.new("RGB", rgba.size, (255, 255, 255))
+        work.paste(rgba, mask=rgba.split()[3])
+    else:
+        work = img.convert("RGB")
     warnings = []
     if work.width < 800 or work.height < 600:
         warnings.append(f"Low resolution ({work.width}×{work.height}); may look soft in print.")

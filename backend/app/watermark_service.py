@@ -66,12 +66,19 @@ OLD_LOGO_FOUND_RIGHTS_UR = ("اس تصویر میں آپ کی پرانی کمپ�
 CLEAN_ERROR_CODES = {"", "none_found", "rights_needed", "low_confidence",
                      "engine_missing", "engine_error", "file_missing",
                      "file_unreadable", "write_failed", "unknown",
-                     "manual_review", "own_branding"}
+                     "manual_review", "own_branding", "damaged_not_usable"}
 
 # Track E user-facing strings (EN + Urdu).
 MANUAL_REVIEW_MSG = ("This photo may have a logo/watermark, but the check "
                      "is not certain. Please look at the photo and choose: "
                      "clean it, replace it with the original, or keep it.")
+DAMAGED_NOT_USABLE_MSG = ("Needs review — this cleaned copy damaged the "
+                          "photo (parts of the picture were erased), so it "
+                          "is not usable. Keep the original photo or clean "
+                          "it again.")
+DAMAGED_NOT_USABLE_MSG_UR = ("جائزہ درکار ہے — اس صاف شدہ نقل نے تصویر کو نقصان "
+                             "پہنچایا (تصویر کے حصے مٹ گئے)، اس لیے یہ قابلِ "
+                             "استعمال نہیں۔ اصل تصویر رکھیں یا دوبارہ صاف کریں۔")
 MANUAL_REVIEW_MSG_UR = ("اس تصویر میں لوگو/واٹر مارک ہو سکتا ہے، لیکن جانچ یقینی "
                         "نہیں۔ براہ کرم تصویر دیکھ کر منتخب کریں: صفائی کریں، اصل "
                         "تصویر سے بدلیں، یا یہی رکھیں۔")
@@ -245,10 +252,71 @@ def clean_gate(result: dict) -> dict:
     copy is flagged for human review instead of silently used)."""
     verified = result.get("verified_clean")
     damage = result.get("damage_gate_pass")
+    passed = verified is True and damage is not False
+    # A damaged clean (e.g. Fast inpainting that erased real objects) is
+    # NEVER usable, however confident detection was: it is held as
+    # Needs-review/not-usable and must not be offered as a choice.
+    damaged = damage is False
     return {"verified_clean": verified if isinstance(verified, bool) else None,
             "damage_gate_pass": damage if isinstance(damage, bool) else None,
             "ghost_frac": result.get("ghost_frac"),
-            "pass": verified is True and damage is not False}
+            "method": str(result.get("method") or ""),
+            "damaged": damaged,
+            "usable": bool(passed and not damaged),
+            "needs_review": bool(damaged or not passed),
+            "pass": passed}
+
+
+def cleaned_copy_usable(image) -> bool:
+    """May this image's cleaned copy be accepted/used in a brochure?
+    False when the damage gate failed (erased objects) — the candidate
+    stays visible for review but cannot be chosen. Integrator: enforce
+    this in POST /api/images/{id}/use-cleaned (main.py) too."""
+    if not getattr(image, "cleaned_path", None):
+        return False
+    if (getattr(image, "clean_error_code", "") or "") == "damaged_not_usable":
+        return False
+    gate = ((getattr(image, "wm_evidence", None) or {}).get("clean_gate")
+            or {})
+    if gate.get("damage_gate_pass") is False or gate.get("damaged") is True:
+        return False
+    if gate.get("usable") is False and gate.get("damaged") is True:
+        return False
+    return True
+
+
+def brochure_photo_warnings(images) -> list[dict]:
+    """Print-time warning flag: included photos that still carry a
+    watermark (or an unusable damaged clean) when the brochure is made.
+    The Create/preview screen must show these before printing/downloading.
+    Resolved photos (accepted clean, accepted clean-original replacement,
+    own branding, clean verdict) produce no warning."""
+    out = []
+    for im in images or []:
+        if getattr(im, "included", True) is False:
+            continue
+        if (getattr(im, "wm_class", "") or "") == "own_branding":
+            continue
+        if (getattr(im, "clean_status", "") or "") == "cleaned":
+            continue
+        if (getattr(im, "replacement_status", "") or "") == "accepted":
+            continue
+        wm_status = getattr(im, "wm_status", "") or ""
+        code = getattr(im, "clean_error_code", "") or ""
+        if code == "damaged_not_usable":
+            out.append({"image_id": getattr(im, "id", None),
+                        "code": "damaged_clean_not_usable",
+                        "message": ("A photo still has its watermark: the "
+                                    "cleaned copy damaged the photo and "
+                                    "cannot be used. Clean it again or "
+                                    "replace it before printing.")})
+        elif wm_status in ("watermarked", "manual_review"):
+            out.append({"image_id": getattr(im, "id", None),
+                        "code": "watermark_still_present",
+                        "message": ("A photo in this brochure still has a "
+                                    "logo/watermark. Clean it, replace it, "
+                                    "or remove it before printing.")})
+    return out
 
 
 def _detect_and_clean(bgr, prefer: str, allow_clean: bool,
@@ -719,6 +787,15 @@ def store_taught_mark(db, user, template, name: str, kind: str,
             "width": template.width, "height": template.height,
             "created_at": now().isoformat()}
     marks = taught_marks(db, user.org_id)
+    for existing in marks:
+        if existing.get("kind") == mark["kind"] \
+                and existing.get("logo_hash") == mark["logo_hash"]:
+            dest.unlink(missing_ok=True)
+            return existing
+    if len(marks) >= 50:
+        dest.unlink(missing_ok=True)
+        raise ValueError(
+            "Too many taught marks are saved. Remove an old mark first.")
     marks.append(mark)
     _save_taught_marks(db, user.org_id, marks)
     return mark
@@ -1003,13 +1080,23 @@ def search_replacement(db, image, bgr) -> dict | None:
         models.PropertyImage.org_id == image.org_id,
         models.PropertyImage.property_id == image.property_id,
         models.PropertyImage.id != image.id)).all()
-    candidates = []
+    # Rank by stored perceptual hash first and load only the closest
+    # few full-size arrays: loading every sibling at once used
+    # hundreds of MB on properties with many large photos.
+    from .images import phash_distance as _phash_distance
+    ranked = []
     for sib in siblings:
         # A sibling that itself carries a watermark is not an original.
         if (getattr(sib, "wm_status", "") or "") == "watermarked":
             continue
         if not _abs_exists(sib.original_path or sib.file_path, image.org_id):
             continue
+        dist = _phash_distance(image.phash, sib.phash) \
+            if getattr(image, "phash", "") and getattr(sib, "phash", "") else 64
+        ranked.append((dist, sib))
+    ranked.sort(key=lambda t: t[0])
+    candidates = []
+    for _dist, sib in ranked[:6]:
         path = _abs(sib.original_path or sib.file_path, image.org_id)
         try:
             candidates.append((sib.id, _load_bgr(path)))
@@ -1205,11 +1292,15 @@ def _apply_cache(db, image, cached, threshold: float) -> bool:
     ev["clean_gate"] = gate
     image.wm_evidence = ev
     accept = image.clean_confidence >= effective and gate_pass
+    damaged = gate.get("damage_gate_pass") is False or gate.get("damaged") is True
     image.clean_error_code = ("" if accept else
+                              "damaged_not_usable" if damaged else
                               "low_confidence"
                               if image.clean_confidence < effective
                               else "manual_review")
-    if not accept and image.clean_confidence >= effective:
+    if damaged and not accept:
+        image.clean_error = DAMAGED_NOT_USABLE_MSG
+    elif not accept and image.clean_confidence >= effective:
         image.clean_error = MANUAL_REVIEW_MSG
     image.clean_status = "cleaned" if accept else "flagged"
     invalidate_rendered(db, property_id=image.property_id)
@@ -1458,6 +1549,14 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
                 image.clean_status = "cleaned"
                 message = (OLD_LOGO_REMOVED if logo_found else
                            "Logo/watermark removed automatically.")
+            elif gate.get("damaged"):
+                # Damaged result (parts erased): Needs-review/not-usable.
+                # It is never offered as a usable choice; the original
+                # stays in the brochure.
+                image.clean_status = "flagged"
+                image.clean_error_code = "damaged_not_usable"
+                image.clean_error = DAMAGED_NOT_USABLE_MSG
+                message = DAMAGED_NOT_USABLE_MSG
             elif image.clean_confidence >= effective_threshold:
                 image.clean_status = "flagged"
                 image.clean_error_code = "manual_review"
@@ -1539,6 +1638,7 @@ def run_clean_job(db, job, progress=None, threshold: float = CONFIDENCE_THRESHOL
 # Optional AI (LaMa + MI-GAN) model status / one-time setup
 # --------------------------------------------------------------------------
 def ai_status(db=None, org_id: str | None = None) -> dict:
+    mg = {}
     try:
         from .watermark import ai as wm_ai
         st = wm_ai.ai_status()
@@ -1588,6 +1688,34 @@ def ai_status(db=None, org_id: str | None = None) -> dict:
                                "but is not working in this copy. Close "
                                "and reopen it; if it still fails, "
                                "reinstall it. Fast cleaning works now.")
+    # First-cleaning state, honestly: models are preinstalled in the
+    # installer, so a bundled copy never prompts a download. A bundled
+    # copy that is present but not working needs a reinstall, not a
+    # download button.
+    bundled = bool(out["bundled"])
+    if out["model_ready"] and bundled:
+        out["first_cleaning_state"] = "ready_bundled"
+    elif out["model_ready"]:
+        out["first_cleaning_state"] = "ready"
+    elif bundled:
+        out["first_cleaning_state"] = "bundled_not_working"
+    elif not out["runtime_available"]:
+        out["first_cleaning_state"] = "runtime_missing"
+    else:
+        out["first_cleaning_state"] = "download_needed"
+    out["download_needed"] = out["first_cleaning_state"] == "download_needed"
+    out["first_cleaning_message"] = {
+        "ready_bundled": "AI cleaning is included with the app and ready. "
+                         "No download is needed.",
+        "ready": "AI cleaning is ready. No download is needed.",
+        "bundled_not_working": "AI cleaning is included with the app but "
+                               "is not working in this copy. Close and "
+                               "reopen it; if it still fails, reinstall "
+                               "the app. No download is needed.",
+        "runtime_missing": "AI cleaning is not working in this copy. "
+                           "Reinstall the app. Fast cleaning works now.",
+        "download_needed": "AI cleaning needs a one-time model download.",
+    }[out["first_cleaning_state"]]
     if db is not None and org_id:
         job = db.scalar(select(models.Job).where(
             models.Job.org_id == org_id, models.Job.kind == "ai_setup")
@@ -1601,8 +1729,11 @@ def ai_status(db=None, org_id: str | None = None) -> dict:
 
 
 def enqueue_ai_setup(db, user) -> models.Job | None:
-    if ai_status(db, user.org_id).get("model_ready"):
-        return None  # already preinstalled/ready; nothing to download
+    status = ai_status(db, user.org_id)
+    if status.get("model_ready") or status.get("bundled"):
+        # Preinstalled in the installer: no user download, ever. A
+        # bundled-but-broken copy is a reinstall, not a download prompt.
+        return None
     for existing in db.scalars(select(models.Job).where(
             models.Job.org_id == user.org_id, models.Job.kind == "ai_setup",
             models.Job.status.in_(("queued", "running")))).all():

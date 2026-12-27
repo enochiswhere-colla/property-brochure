@@ -25,7 +25,16 @@ def main() -> int:
     entries = json.loads(MANIFEST.read_text(encoding="utf-8"))["files"]
     restored = skipped = 0
     for entry in entries:
-        dest = ROOT / entry["path"]
+        # Manifest paths must stay inside the repo: a corrupted or
+        # tampered manifest must not write outside the checkout.
+        dest = (ROOT / entry["path"]).resolve()
+        if ROOT.resolve() not in dest.parents:
+            print(f"::error::asset path escapes repo: {entry['path']}")
+            return 1
+        for part in entry["parts"]:
+            if ROOT.resolve() not in (ROOT / part).resolve().parents:
+                print(f"::error::asset part escapes repo: {part}")
+                return 1
         if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == entry["sha256"]:
             skipped += 1
             continue
@@ -38,7 +47,9 @@ def main() -> int:
             print(f"::error::checksum mismatch restoring {entry['path']}")
             return 1
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(dest)
         restored += 1
     print(f"Binary assets: {restored} restored, {skipped} already present.")
     return 0

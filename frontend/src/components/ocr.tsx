@@ -30,9 +30,12 @@ type ScreenshotItem = {
 
 let nextId = 1;
 
-export function ScreenshotOcrPanel({busy, onUseTexts}: {
+export function ScreenshotOcrPanel({busy, onUseTexts, initialFiles, onInitialFilesConsumed}: {
   busy: boolean;
   onUseTexts: (texts: string[]) => void;
+  /** Screenshots dropped/pasted in the smart Add-property box. */
+  initialFiles?: File[];
+  onInitialFilesConsumed?: () => void;
 }) {
   const {t} = useTranslation();
   const toast = useStore((s) => s.toast);
@@ -75,6 +78,16 @@ export function ScreenshotOcrPanel({busy, onUseTexts}: {
     if (fresh.length) setItems((prev) => [...prev, ...fresh].slice(0, MAX_SCREENSHOTS));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t, toast, uiLang]);
+
+  // Screenshots handed over from the smart box start reading at once.
+  const initialConsumedRef = useRef(false);
+  useEffect(() => {
+    if (initialConsumedRef.current || !initialFiles?.length) return;
+    initialConsumedRef.current = true;
+    addFiles(initialFiles);
+    onInitialFilesConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFiles]);
 
   // Paste-from-clipboard: while this tab is open, pasting a copied
   // screenshot anywhere adds it (and pasting again adds another). Text
@@ -197,9 +210,9 @@ export function ScreenshotOcrPanel({busy, onUseTexts}: {
         <button type="button" className="btn2" disabled={busy} onClick={pasteFromClipboard}>
           <ClipboardPaste size={16} />{t('screenshotPaste')}
         </button>
-        <label className="btn2 cursor-pointer">
+        <label className={`btn2 ${busy ? 'opacity-50 pointer-events-none' : 'cursor-pointer'}`}>
           <Camera size={16} />{t('camera')}
-          <input type="file" accept="image/*" capture="environment" className="sr-only"
+          <input type="file" accept="image/*" capture="environment" className="sr-only" disabled={busy}
             aria-label={t('camera')}
             onChange={(e) => { const fs = [...(e.target.files || [])]; e.target.value = ''; addFiles(fs); }} />
         </label>

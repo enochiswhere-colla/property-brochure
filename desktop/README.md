@@ -21,6 +21,10 @@ Property Brochure.exe / .app / AppImage
       frontend/dist/  built web UI
       templates/  brochure templates
       browsers/   Playwright headless Chromium for PDF/link rendering
+      models/     preinstalled watermark AI models (LaMa + MI-GAN,
+                  fetched + SHA-256 verified at build time by
+                  packaging/fetch_models.py; the user never
+                  downloads anything)
 ```
 
 On launch the shell runs:
@@ -72,7 +76,6 @@ push a `v*` tag to also publish a GitHub Release):
 | Platform | File | Notes |
 |----------|------|-------|
 | Windows x64 | NSIS `.exe` setup | Per-user install (no admin prompt), desktop + Start-menu shortcuts, uninstaller in Settings |
-| macOS Intel | `.dmg` | macos-13 runner |
 | macOS Apple Silicon | `.dmg` | macos-14 runner |
 | Linux x64 | `.AppImage` + `.deb` | deb depends on `libwebkit2gtk-4.1-0`, `libgtk-3-0` |
 
@@ -99,11 +102,21 @@ cd frontend && npm ci && npm run build && cd ..
 PLAYWRIGHT_BROWSERS_PATH="$PWD/desktop/src-tauri/resources/chromium" \
   python -m playwright install --only-shell chromium
 
-# 3. Freeze the sidecar and stage it with the target-triple suffix
-#    Tauri requires, e.g. binaries/brochure-server-x86_64-pc-windows-msvc.exe
-python packaging/build_sidecar.py   # see workflow "Stage sidecar" step
+# 3. Watermark AI models (preinstalled in the installer; Tauri
+#    bundles desktop/src-tauri/resources/models, so stage them there
+#    too or `tauri build` fails on the missing resource folder)
+python packaging/fetch_models.py
+mkdir -p desktop/src-tauri/resources/models
+cp packaging/models/lama_fp32.onnx packaging/models/migan_pipeline_v2.onnx \
+   desktop/src-tauri/resources/models/
 
-# 4. Shell
+# 4. Freeze the sidecar and stage it with the target-triple suffix
+#    Tauri requires, e.g. binaries/brochure-server-x86_64-pc-windows-msvc.exe,
+#    plus the whole onedir folder as resources/sidecar (see the
+#    workflow "Stage sidecar" step for the exact commands)
+python packaging/build_sidecar.py --skip-browsers --require-models
+
+# 5. Shell
 cd desktop && npm install && npx tauri build   # or: npx tauri dev
 ```
 
@@ -121,14 +134,14 @@ CI runs it after every build.
   `externalBin` sidecar, resource mapping
   (`../../frontend/dist` → `frontend/dist`, `../../templates` →
   `templates`, `resources/chromium` → `browsers`,
-  `resources/sidecar` → `sidecar`).
+  `resources/sidecar` → `sidecar`, `resources/models` → `models`).
 - `src-tauri/capabilities/default.json` — core defaults only; the
   webview needs no IPC permissions (spawning happens in Rust, the UI
   talks HTTP to loopback).
 - `src-tauri/icons/` — generated from `frontend/public/icons/icon-512.png`.
 - `src-tauri/binaries/`, `src-tauri/resources/chromium/`,
-  `src-tauri/resources/sidecar/` — staged at
-  build time, git-ignored except `.gitkeep`.
+  `src-tauri/resources/sidecar/`, `src-tauri/resources/models/` —
+  staged at build time, git-ignored.
 
 Note: `app.security.csp` is `null` because the window navigates to the
 sidecar's loopback origin, which serves its own headers; the shell

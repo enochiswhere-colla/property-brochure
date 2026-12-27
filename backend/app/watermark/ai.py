@@ -153,7 +153,10 @@ def model_is_valid(path: Path) -> bool:
         return False
     key = (str(path), st.st_size, st.st_mtime_ns)
     if key not in _valid_cache:
-        _valid_cache.clear()
+        # Keep both models cached: clearing here re-hashed 208 MB
+        # on every status call once MI-GAN was checked too.
+        while len(_valid_cache) >= 8:
+            _valid_cache.pop(next(iter(_valid_cache)))
         _valid_cache[key] = _sha256(path) == MODEL_SHA256
     return _valid_cache[key]
 
@@ -233,7 +236,8 @@ def _file_is_valid(path: Path, size: int, sha256: str) -> bool:
         return False
     key = (str(path), st.st_size, st.st_mtime_ns)
     if key not in _valid_cache:
-        _valid_cache.clear()
+        while len(_valid_cache) >= 8:
+            _valid_cache.pop(next(iter(_valid_cache)))
         _valid_cache[key] = _sha256(path) == sha256
     return _valid_cache[key]
 
@@ -541,7 +545,7 @@ class MiganInpainter:
             import onnxruntime as ort
         except Exception as exc:
             raise AiUnavailable(
-                "AI runtime is not installed yet. Run the AI setup once, then start again."
+                "AI cleaning is included with the app but is not working in this copy. Reinstall it; Fast cleaning works meanwhile."
             ) from exc
         path = ensure_migan_model(model_dir=model_dir, download=download, progress=progress)
         opts = ort.SessionOptions()
@@ -1080,7 +1084,10 @@ def clean_best(bgr: np.ndarray, mask: np.ndarray,
         try:
             cleaned, einfo = run_engine(name, bgr, mask, runners=runners,
                                         model_dir=model_dir, download=download, progress=progress)
-        except AiUnavailable as exc:
+        except Exception as exc:
+            # One engine crashing (ONNX session/shape error) must
+            # not kill the whole clean: record it and try the next
+            # candidate; AiUnavailable for all is raised below.
             attempts.append({"engine": name, "passed": False, "score": None, "unavailable": str(exc)})
             continue
         cleaned, rinfo = dark_detail_recomposite(bgr, cleaned, mask)
@@ -1100,7 +1107,7 @@ def clean_best(bgr: np.ndarray, mask: np.ndarray,
             return cleaned, {"engine": name, "attempts": attempts,
                              "confidence": 0.85, "verified": True}
     if best is None:
-        raise AiUnavailable("No AI engine is available yet. Download the AI models in Settings, or use Fast cleaning.")
+        raise AiUnavailable("No AI engine is available in this copy of the app. Repair/reinstall it, or use Fast cleaning.")
     score, cleaned, name = best
     return cleaned, {"engine": name, "attempts": attempts,
                      "confidence": round(max(0.30, 0.60 - 0.25 * min(1.0, score)), 3),

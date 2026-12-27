@@ -56,7 +56,7 @@ describe('template gallery (visual cards)', () => {
   it('tapping a style clears stale slides and re-renders at once (Create wiring)', () => {
     // No stacked preview images, no style dropdown.
     expect(createSrc).not.toContain('preview-style');
-    expect(createSrc).toContain('<SlideViewer pages={pages} cacheKey={previewVersion}/>');
+    expect(createSrc).toContain('<SlideViewer pages={pages} cacheKey={previewVersion} warnings={slideWarnings}/>');
     expect(createSrc).toContain('onChange={chooseStyle}');
     // Stale slides cleared + immediate fresh render with the new style's
     // own colours/font; queued if another job is busy.
@@ -145,5 +145,33 @@ describe('slide viewer', () => {
     expect(screen.getByTestId('slide-counter').textContent).toMatch(/2|۲/);
     fireEvent.keyDown(screen.getByTestId('slide-stage'), {key: 'ArrowRight'});
     expect(screen.getByTestId('slide-counter').textContent).toMatch(/1|۱/);
+  });
+});
+
+describe('print-time photo warnings wiring', () => {
+  const warnings = [{code: 'watermark_still_present',
+    message: 'A photo in this brochure still has a logo/watermark.'}];
+  it('SlideViewer shows warnings as an alert before download/print', () => {
+    render(<SlideViewer pages={pages} cacheKey={1} warnings={warnings} />);
+    const banner = screen.getByTestId('brochure-photo-warnings');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner.textContent).toContain('still has a logo/watermark');
+  });
+  it('no warnings -> no banner; warnings show even with no pages', () => {
+    const {rerender} = render(<SlideViewer pages={pages} cacheKey={1} />);
+    expect(screen.queryByTestId('brochure-photo-warnings')).toBeNull();
+    rerender(<SlideViewer pages={[]} cacheKey={1} warnings={warnings} />);
+    expect(screen.getByTestId('brochure-photo-warnings')).toBeInTheDocument();
+  });
+  it('Create passes API photo_warnings into both slide viewers', () => {
+    // Preview response is the freshest source; property payload is the
+    // pre-preview fallback. Both Choose-design and Download viewers
+    // receive them, plus a banner when no preview pages exist yet.
+    expect(createSrc).toContain('setPhotoWarnings(d.photo_warnings||[])');
+    expect(createSrc).toContain('setPhotoWarnings(p.photo_warnings||[])');
+    expect(createSrc).toContain(
+      'const slideWarnings=photoWarnings??property?.photo_warnings??[]');
+    expect(createSrc.split('warnings={slideWarnings}')).toHaveLength(3);
+    expect(createSrc).toContain('photoWarningBanner');
   });
 });

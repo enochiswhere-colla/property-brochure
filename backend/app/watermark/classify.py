@@ -333,6 +333,7 @@ def _verify_regions(bgr, det, regions: list[dict]):
     for i, r in enumerate(regions):
         box = (r["x"], r["y"], r["w"], r["h"])
         verdict = "ambiguous"
+        detail: dict = {}
         try:
             if r["type"] == "text":
                 if mask is not None and np.any(mask):
@@ -353,12 +354,22 @@ def _verify_regions(bgr, det, regions: list[dict]):
                 if mask is not None and np.any(mask):
                     blend = _blend_stats(bgr, box, mask)[0]
                     sign_agree, sign_n = _sign_agreement(bgr, box, mask)
+                detail = {"glyphs": int(glyphs), "sides": int(sides),
+                          "dominant": round(float(dominant), 3),
+                          "spanning": round(float(spanning), 3),
+                          "sign_agree": round(float(sign_agree), 3)}
                 if banner and sides >= 1 and glyphs >= 2 \
                         and dominant >= 0.30:
                     verdict = "verified"
                 elif sides >= 2 and glyphs >= 1 \
-                        and dominant >= 0.28 and spanning < 0.85:
-                    verdict = "verified"  # solid badge plate
+                        and dominant >= 0.40 and spanning < 0.85:
+                    # Solid badge plate. The dominant-colour floor
+                    # is 0.40, not 0.28: a clean facade chunk
+                    # (wall colour 0.287, windows counted as
+                    # glyphs, 3 stepping sides) verified as a
+                    # plate at 0.28, while real badge plates
+                    # measure 0.43-0.81 dominant.
+                    verdict = "verified"
                 elif glyphs >= 3 and dominant >= 0.45:
                     # Lettered solid plate whose box is padded a few
                     # px past the plate edge, so boundary-side steps
@@ -367,9 +378,18 @@ def _verify_regions(bgr, det, regions: list[dict]):
                     # several glyphs is still decisive overlay
                     # evidence; a scene box has no dominant colour.
                     verdict = "verified"
-                elif blend or (sign_n >= 80 and sign_agree >= 0.75):
-                    verdict = "verified"  # translucent overlay blend
-                elif _hard_corroborated(box) and sign_agree >= 0.62:
+                elif (glyphs >= 1 or sides >= 1) and (
+                        blend or (sign_n >= 80 and sign_agree >= 0.75)):
+                    # Translucent overlay blend. A mark-free box
+                    # with no stepping side is not verified by
+                    # blend alone: a cloud/sky strip deviates
+                    # one-way toward white exactly like a faint
+                    # overlay (clean facade strip, glyphs=0,
+                    # sides=0, resultant 0.85).
+                    verdict = "verified"
+                elif (glyphs >= 1 or sides >= 1) \
+                        and _hard_corroborated(box) \
+                        and sign_agree >= 0.62:
                     verdict = "verified"  # hard pass + one-way shift
                 elif i in grid or (glyphs == 0 and spanning >= 0.90) \
                         or (glyphs == 0 and sides < 2) \
@@ -383,6 +403,7 @@ def _verify_regions(bgr, det, regions: list[dict]):
             verdict = "ambiguous"
         r = dict(r)
         r["verdict"] = verdict
+        r.update(detail)
         (verified if verdict == "verified" else scene_like).append(r)
     return verified, scene_like
 
@@ -476,9 +497,10 @@ def _weak_probes(bgr: np.ndarray) -> dict:
         _kept = _verified + [r for r in _scene
                              if not (r.get("verdict") == "architecture"
                                      and r["confidence"] < 0.85)]
-        out["regions"] = [_scale_back({k: v for k, v in r.items()
-                                       if k != "verdict"})
-                          for r in _kept]
+        # Keep the verdict: a strong weak logo region that is not
+        # positively architecture is promoted by classify_image,
+        # an architecture one only forces manual review.
+        out["regions"] = [_scale_back(dict(r)) for r in _kept]
         if not out["regions"]:
             out["text_score"] = 0.0
             out["hard_conf"] = 0.0
@@ -577,12 +599,78 @@ def _text_hits(text: str, platform_names, own_names) -> dict:
 # --------------------------------------------------------------------------
 # template matching
 # --------------------------------------------------------------------------
-def _template_matches(bgr, templates) -> list[dict]:
+def _region_template_match(bgr, tpl, regions):
+    """Verify a template at a detector region of matching aspect.
+
+    ``find_logo``'s global search misses a large translucent
+    wordmark over a windowed facade (alpha 0.30, width 0.62 of
+    frame: no verified instance at any scale), while the generic
+    detector boxes it accurately (604x179 vs the true 635x194).
+    Fitting the template's alpha model at that box separates it
+    from the same box on the clean scene (opacity 0.22/fit
+    0.41/corr 0.25 vs opacity 0.01/fit 0.20/corr 0.11; a small
+    offset/scale search on clean scenes reaches at most
+    opacity 0.08/fit 0.28/corr 0.11). Returns (score, box) or
+    None. Only aspect-matching logo regions are tried, so a
+    template is never forced onto unrelated scene structure.
+    """
+    from . import logo_template as lt
+    try:
+        tpl = lt.load_logo(tpl)
+    except Exception:
+        return None
+    tpl_aspect = tpl.width / max(1.0, float(tpl.height))
+    height, width = bgr.shape[:2]
+    best = None
+    for r in regions or []:
+        if r["type"] != "logo" or r["w"] < 40 or r["h"] < 16:
+            continue
+        aspect = r["w"] / max(1.0, float(r["h"]))
+        if not (0.72 <= aspect / tpl_aspect <= 1.38):
+            continue
+        for sf in (0.92, 1.0, 1.08):
+            bw, bh = int(r["w"] * sf), int(r["h"] * sf)
+            if bw < 24 or bh < 10 or bw > width or bh > height:
+                continue
+            for dxf in (-0.03, 0.0, 0.03):
+                for dyf in (-0.05, 0.0, 0.05):
+                    bx = int(r["x"] + (r["w"] - bw) / 2.0 + dxf * r["w"])
+                    by = int(r["y"] + (r["h"] - bh) / 2.0 + dyf * r["h"])
+                    if bx < 0 or by < 0 or bx + bw > width \
+                            or by + bh > height:
+                        continue
+                    try:
+                        tpl_bgr, tpl_alpha = lt._scaled_template_xy(
+                            tpl, bw / float(tpl.width),
+                            bh / float(tpl.height))
+                        _a, opacity, fit, _cons, corr, _sig, _fc, _cb = \
+                            lt._estimate_alpha_at(
+                                bgr, bx, by, tpl_bgr, tpl_alpha,
+                                light=True)
+                    except Exception:
+                        continue
+                    if opacity >= 0.10 and fit >= 0.32 and corr >= 0.18:
+                        score = float(min(
+                            0.92, 0.45 + 0.5 * fit + 0.3 * corr))
+                        if best is None or score > best[0]:
+                            best = (score, {"x": bx, "y": by,
+                                            "w": bw, "h": bh})
+    return best
+
+
+def _template_matches(bgr, templates, regions=None) -> list[dict]:
     if not templates:
         return []
     from . import logo_template as lt
     matches = []
     for name, tpl in templates:
+        guided = _region_template_match(bgr, tpl, regions)
+        if guided is not None:
+            score, box = guided
+            matches.append({"name": name,
+                            "score": round(float(score), 3),
+                            "box": [box]})
+            continue
         try:
             res = lt.find_logo(bgr, tpl)
         except Exception:
@@ -622,7 +710,8 @@ def classify_image(bgr: np.ndarray, org_profile=None, *,
     clean|watermarked|manual_review and class in
     platform|own_branding|uncertain|none.
     """
-    if bgr is None or bgr.ndim != 3:
+    if bgr is None or bgr.ndim != 3 or bgr.shape[2] not in (3, 4) \
+            or bgr.shape[0] == 0 or bgr.shape[1] == 0:
         raise ValueError("classify_image needs a colour (BGR) image")
     if bgr.shape[2] == 4:
         bgr = bgr[:, :, :3]
@@ -639,9 +728,9 @@ def classify_image(bgr: np.ndarray, org_profile=None, *,
     det_conf = float(det.confidence)
 
     platform_matches = _template_matches(
-        bgr, _template_list(org_profile, "platform_templates"))
+        bgr, _template_list(org_profile, "platform_templates"), regions)
     own_matches = _template_matches(
-        bgr, _template_list(org_profile, "own_templates"))
+        bgr, _template_list(org_profile, "own_templates"), regions)
     _pm, platform_score, platform_boxes = _best_match(platform_matches)
     _om, own_score, own_boxes = _best_match(own_matches)
 
@@ -707,7 +796,7 @@ def classify_image(bgr: np.ndarray, org_profile=None, *,
     # 2) Own branding: template found and it explains the evidence.
     if own_matches:
         unexplained = [r for r in regions if not _explained_by(r, own_boxes)]
-        if not unexplained and not ocr_platform:
+        if not unexplained and not ocr_platform and not source_platform:
             return result("clean", "own_branding",
                           max(0.72, own_score))
         if unexplained and pattern >= PLATFORM_PATTERN_STRONG:
@@ -719,27 +808,65 @@ def classify_image(bgr: np.ndarray, org_profile=None, *,
 
     # 3) Generic detection.
     if det.detected:
+        pattern_all, _tags_all = _pattern_score(regions, width, height)
+        # Strong lettering evidence: a confident text region in a
+        # platform placement. Region verification labels real
+        # diagonal/corner/sky lettering "architecture" (deviations
+        # point both ways over varied scene), so verified-only
+        # pattern scoring missed it (white text on sky, faint
+        # tiled diagonal). Clean scenes carry no confident text
+        # region (their detector hits are logo-shaped scene
+        # chunks), so this does not promote clean photos.
+        strong_text = det_conf >= 0.80 and pattern_all >= 0.60 and any(
+            r["type"] == "text" and r["confidence"] >= 0.80
+            for r in regions)
         if not verified_regions:
-            # HARD RULE (Track N): detector evidence can never be
-            # overridden to "clean" by region verification. The
-            # architecture verdicts are heuristics; on a3/a4/b8/e1/
-            # g2 they labelled real marks (det conf 0.88-0.95)
-            # architecture and the photo classified clean. Region
-            # verification may only choose between watermarked and
-            # manual_review. A high-confidence detection whose
-            # regions (verified or not) match a platform placement
-            # pattern is watermarked; anything else a human decides.
-            pattern_all, _tags_all = _pattern_score(regions, width, height)
-            if ocr_platform or (det_conf >= 0.85 and pattern_all >= 0.60):
+            # Detector evidence is never overridden to "clean" by
+            # region verification alone (Track N: architecture
+            # verdicts labelled real marks at det conf 0.88-0.95).
+            # But a blanket det>=0.85 promotion is equally wrong:
+            # the detector fires at 0.86-0.90 on clean synthetic
+            # scenes (house/facade/window chunks labelled
+            # architecture, glyphs=0), and those photos must not
+            # be auto-cleaned. Promotion therefore needs evidence
+            # beyond detector confidence: strong lettering, an
+            # ambiguous (not positively architecture) logo region
+            # at high confidence, or overwhelming confidence.
+            # Everything else is honest manual_review.
+            ambiguous_logo = any(
+                r["type"] == "logo" and r.get("verdict") == "ambiguous"
+                for r in scene_like_regions)
+            if ocr_platform or strong_text \
+                    or (det_conf >= 0.85 and ambiguous_logo
+                        and pattern_all >= 0.60) \
+                    or (det_conf >= 0.93 and pattern_all >= 0.60):
                 return result("watermarked", "platform",
                               max(0.62, 0.7 * det_conf))
-            if ocr_platform:
-                return result("manual_review", "platform", 0.5)
+            # Narrow clean recovery: weak detection where every
+            # logo region is positively architecture (spanning
+            # scene edges, no glyphs, two-way deviations) and no
+            # text evidence exists. Below the det-conf range
+            # where real marks were mislabelled architecture
+            # (0.88-0.95), this is scene structure, not a mark.
+            logo_scene = [r for r in scene_like_regions
+                          if r["type"] == "logo"]
+            if det_conf < 0.80 and logo_scene and all(
+                    r.get("verdict") == "architecture"
+                    and r.get("glyphs", 1) == 0
+                    and r.get("spanning", 0.0) >= 0.85
+                    and r.get("sign_agree", 1.0) < 0.60
+                    for r in logo_scene) and all(
+                    r["confidence"] < 0.70 for r in regions
+                    if r["type"] == "text") \
+                    and not ocr_platform and not source_platform:
+                return result("clean", "none", 0.62)
             return result("manual_review", "uncertain",
                           max(0.38, 0.6 * det_conf))
-        if ocr_own and not ocr_platform and pattern < PLATFORM_PATTERN_STRONG:
+        if ocr_own and not ocr_platform and not source_platform \
+                and pattern < PLATFORM_PATTERN_STRONG:
             return result("clean", "own_branding", 0.66)
-        if pattern >= PLATFORM_PATTERN_MIN or ocr_platform:
+        if pattern >= PLATFORM_PATTERN_MIN or ocr_platform \
+                or strong_text:
             conf = 0.45 * det_conf + 0.45 * max(pattern, 0.7 if ocr_platform else 0.0) + 0.10
             if det_conf >= DETECT_CONF_STRONG or pattern >= PLATFORM_PATTERN_STRONG:
                 return result("watermarked", "platform", max(0.68, conf))
@@ -747,10 +874,27 @@ def classify_image(bgr: np.ndarray, org_profile=None, *,
         return result("manual_review", "uncertain",
                       max(0.40, 0.7 * det_conf))
 
-    # 4) Sub-threshold evidence: never clean.
+    # 4) Sub-threshold evidence: never clean. A strong weak logo
+    # region (the main detector's evidence gate skipped the glyph
+    # phase, the weak probe's full large-logo pass found the mark
+    # at 0.88 in a platform placement, not positively
+    # architecture) is watermarked; weaker hits stay manual.
     weak_hit = weak["max_score"] >= WEAK_TEXT_MIN or \
         weak["hard_conf"] >= WEAK_HARD_MIN or bool(weak["regions"])
     if weak_hit or ocr_platform or source_platform:
+        # Confidence strictly above 0.85 (several passes cap
+        # scene-shaped hits at exactly 0.85 -- a clean interior
+        # weak region measures 0.850) and a large region (the
+        # missed centred logo spans 0.17 of frame; the clean
+        # interior hit spans 0.06).
+        strong_weak_logo = pattern >= 0.80 and any(
+            r["type"] == "logo" and r["confidence"] > 0.85
+            and r["w"] * r["h"] >= 0.08 * width * height
+            and r.get("verdict") != "architecture"
+            for r in weak["regions"])
+        if strong_weak_logo and not ocr_own:
+            return result("watermarked", "platform",
+                          max(0.68, 0.75 * weak["max_score"]))
         if ocr_platform or pattern >= 0.70:
             return result("manual_review", "platform",
                           max(0.42, 0.6 * weak["max_score"] + 0.15))

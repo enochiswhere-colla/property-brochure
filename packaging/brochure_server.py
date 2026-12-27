@@ -111,19 +111,30 @@ def lan_ip() -> str:
 def announce_ready(port: int, ready_file: str, open_browser: bool) -> None:
     url = f"http://127.0.0.1:{port}"
     deadline = time.time() + 120
+    healthy = False
     while time.time() < deadline:
         try:
             with urllib.request.urlopen(url + "/api/health", timeout=2) as r:
                 if r.status == 200:
+                    healthy = True
                     break
         except Exception:
             time.sleep(0.4)
+    if not healthy:
+        # Never write a ready file (or open a browser) for a server
+        # that did not answer: the desktop shell and smoke scripts
+        # treat the ready file as proof the engine is up.
+        print(f"Property Brochure did not become healthy at {url} "
+              "within 120s; not signalling ready.", flush=True)
+        return
     info = {"port": port, "url": url, "lan_url": f"http://{lan_ip()}:{port}"}
     print(f"Property Brochure running at {url}  (phone: {info['lan_url']})", flush=True)
     if ready_file:
         p = Path(ready_file)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(info))
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(info))
+        tmp.replace(p)  # atomic: readers never see partial JSON
     if open_browser:
         webbrowser.open(url)
 

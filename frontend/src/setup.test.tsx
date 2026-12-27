@@ -7,7 +7,7 @@ import {
 } from './lib/setup';
 import {
   PropertyLinkBox, PasteTextSummary, TemplatePicker, PropertyStylePreview,
-  ProfileCompleteness, DemoDataButton,
+  ProfileCompleteness,
 } from './components/setup';
 import {SetupWizardView} from './pages/Setup';
 import {applyLang, resources} from './lib/i18n';
@@ -21,6 +21,8 @@ import setupPageSrc from './pages/Setup.tsx?raw';
 import setupLibSrc from './lib/setup.ts?raw';
 // @ts-ignore
 import appSrc from './App.tsx?raw';
+// @ts-ignore
+import setupCompSrc from './components/setup.tsx?raw';
 
 beforeEach(() => { applyLang('en'); localStorage.clear(); sessionStorage.clear(); });
 afterEach(() => { applyLang('en'); vi.restoreAllMocks(); });
@@ -265,18 +267,17 @@ describe('no hardcoded demo/sample company data', () => {
       expect(src).not.toMatch(/fictional sample/i);
     }
   });
-  it('demo data loads only on explicit, confirmed request', async () => {
-    const onLoad = vi.fn(async () => ({}));
-    vi.spyOn(window, 'confirm').mockReturnValue(false);
-    const {rerender} = render(<DemoDataButton onLoad={onLoad} />);
-    expect(screen.getByText(/clearly labelled sample/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', {name: 'Load demo data'}));
-    expect(onLoad).not.toHaveBeenCalled();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
-    rerender(<DemoDataButton onLoad={onLoad} />);
-    fireEvent.click(screen.getByRole('button', {name: 'Load demo data'}));
-    await vi.waitFor(() => expect(onLoad).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(screen.getByRole('button', {name: 'Load demo data'})).not.toBeDisabled());
+  it('dead DemoDataButton component and strings are removed', () => {
+    expect(setupCompSrc).not.toContain('DemoDataButton');
+    expect(setupCompSrc).not.toContain('loadDemo');
+    expect(setupCompSrc).not.toContain('/demo/load');
+    const en = resources.en.translation as any;
+    const ur = resources.ur.translation as any;
+    for (const k of ['loadDemo', 'demoHelp', 'demoConfirm', 'demoLoaded',
+                     'demoUnavailable']) {
+      expect(en[k]).toBeUndefined();
+      expect(ur[k]).toBeUndefined();
+    }
   });
 });
 
@@ -285,7 +286,7 @@ describe('i18n coverage for new strings', () => {
     const en = resources.en.translation as any;
     const ur = resources.ur.translation as any;
     Object.keys(en).forEach((k) => expect(ur[k], k).toBeTruthy());
-    for (const k of ['pasteLinkTitle', 'setupTitle', 'altBlocked', 'loadDemo', 'livePreview']) {
+    for (const k of ['pasteLinkTitle', 'setupTitle', 'altBlocked', 'livePreview']) {
       expect(en[k]).toBeTruthy(); expect(ur[k]).toBeTruthy(); expect(ur[k]).not.toBe(en[k]);
     }
   });

@@ -1,4 +1,4 @@
-import base64, html, io, json, math, re
+import base64, html, io, json, math, os, re
 from pathlib import Path
 import segno
 from . import config
@@ -11,8 +11,9 @@ from .utils import format_pkr, format_money, area_conversions
 # Per-template metadata drives behaviour that used to be hardcoded by old ID:
 # structure variant, head/body/label fonts, alignment, price treatment and
 # the paper/ink pair used for server-side contrast correction. Every style
-# carries a gradient (approved previews, 2026-12-21 revision note); no style
-# uses rotated text anywhere.
+# carries a gradient; no style uses rotated text anywhere. 2026-12-27 owner
+# direction: designs are visually distinct (several light/white, not all dark
+# brown) and each has its own page-2 layout variant (page2).
 DEFAULT_TEMPLATE_ID = "minimal-editorial"
 
 # Removed in v2.5. Kept only so stored/imported records and API writes that
@@ -27,7 +28,8 @@ LEGACY_TEMPLATE_IDS = frozenset({
 })
 
 def _t(id, name, description, structure, head, body, label, align, price_style,
-       primary, secondary, accent, paper, ink, gradient, price_bg=None):
+       primary, secondary, accent, paper, ink, gradient, price_bg=None,
+       page2="hairline"):
     # price_style "dark-on-light": the theme paints the price on a light
     # pill/badge (price_bg = darkest pill gradient stop); the safety layer
     # must put dark text on it, never the white/cream used on dark paper.
@@ -36,88 +38,91 @@ def _t(id, name, description, structure, head, body, label, align, price_style,
             "label_font": label, "align": align, "price_style": price_style,
             "price_bg": price_bg,
             "colors": {"primary": primary, "secondary": secondary, "accent": accent},
-            "paper": paper, "ink": ink, "gradient": gradient,
+            "paper": paper, "ink": ink, "gradient": gradient, "page2": page2,
             "font": "serif" if head in ("Playfair Display", "Cormorant Garamond",
                                         "DM Serif Display") else "sans"}
 
 BUILTIN_TEMPLATES = [
  _t("minimal-editorial", "Minimal Editorial",
-    "Best for calm premium listings: charcoal gradient, off-centre editorial column, bronze-framed photo and hairline rules.",
+    "Best for calm premium listings: ivory-white page, off-centre editorial column, bronze-framed photo and hairline rules.",
     "standard", "Playfair Display", "Inter", "Inter", "left", "gradient-text",
-    "#17130f", "#241c14", "#d9a441", "#1b1510", "#f3ead9",
-    "linear-gradient(90deg,#e8c87e,#d9a441)"),
+    "#faf7f0", "#efe6d4", "#8a5a12", "#faf7f0", "#262019",
+    "linear-gradient(90deg,#8a5a12,#6b4423)", page2="hairline"),
  _t("bold-poster", "Bold Poster",
     "Best for fast-moving sales: giant poster headline and price on a charcoal-to-bronze gradient, photo band below.",
     "poster", "Anton", "Poppins", "Poppins", "left", "white",
     "#8c5a2b", "#2e2015", "#e8c87e", "#33200f", "#f3ead9",
-    "linear-gradient(135deg,#8c5a2b 0%,#6b4423 45%,#33200f 100%)"),
+    "linear-gradient(135deg,#8c5a2b 0%,#6b4423 45%,#33200f 100%)",
+    page2="poster-bands"),
  _t("corporate-grid", "Corporate Grid",
-    "Best for agencies and commercial property: near-black gradient, bronze header rule, modular stat cards and a tidy specification grid.",
+    "Best for agencies and commercial property: white page, navy header band, blue accents and modular specification cards.",
     "standard", "Montserrat", "Inter", "Inter", "left", "white",
-    "#16100b", "#2a1d12", "#d9a441", "#1a120b", "#f3ead9",
-    "linear-gradient(90deg,#16100b,#3a2817)"),
+    "#14213d", "#e3ebf7", "#1d4ed8", "#ffffff", "#16233c",
+    "linear-gradient(90deg,#14213d,#1d4ed8)", page2="grid-cards"),
  _t("soft-rounded", "Soft and Rounded",
-    "Best for family homes: dark cocoa gradient, rounded cards, pill labels and a bronze price pill.",
-    "standard", "Nunito", "Nunito", "Nunito", "left", "white",
-    "#3a2417", "#2e1c11", "#e8c87e", "#2a1a10", "#f7f0df",
-    "linear-gradient(135deg,#241610,#3a2417 60%,#2e1c11)"),
+    "Best for family homes: warm cream page, rounded cards, pill labels and a terracotta price.",
+    "standard", "Nunito", "Nunito", "Nunito", "left", "accent",
+    "#fff8f1", "#f6e0cf", "#b44a26", "#fff8f1", "#472a24",
+    "linear-gradient(135deg,#f6e0cf,#eec9ae)", page2="soft-cards"),
  _t("dark-tech", "Dark Tech",
-    "Best for modern apartments and smart homes: deep charcoal-to-brown gradient, bronze accents and mono captions.",
+    "Best for modern apartments and smart homes: deep navy page, cyan accents and mono captions.",
     "standard", "Space Grotesk", "Inter", "JetBrains Mono", "left", "accent",
-    "#120c07", "#241a12", "#e8c87e", "#150e08", "#f3ead9",
-    "linear-gradient(135deg,#120c07 0%,#2e2015 55%,#1a120b 100%)"),
+    "#0b1220", "#16233a", "#38bdf8", "#0b1220", "#e6f2ff",
+    "linear-gradient(135deg,#0b1220 0%,#12314d 100%)", page2="tech-mono"),
  _t("magazine-asymmetric", "Magazine Asymmetric",
-    "Best for signature listings: espresso gradient, overlapping photo and text panel, drop cap and pull quote.",
+    "Best for signature listings: warm white page, burgundy accents, overlapping photo and text panel, drop cap and pull quote.",
     "magazine", "DM Serif Display", "Inter", "Poppins", "left", "accent",
-    "#1d130c", "#2e2015", "#e8c87e", "#20150d", "#f3ead9",
-    "linear-gradient(90deg,#d9a441,#8c5a2b)"),
+    "#fdfaf5", "#f1e4da", "#7f1d2d", "#fdfaf5", "#2e211a",
+    "linear-gradient(90deg,#7f1d2d,#a63d50)", page2="magazine-cols"),
  _t("split-screen", "Split Screen",
-    "Best for homes with one strong photo: half photo, half gradient text panel, sides alternating per page.",
+    "Best for homes with one strong photo: half photo, half deep-teal text panel, sides alternating per page.",
     "split", "Montserrat", "Inter", "Montserrat", "left", "white",
-    "#241708", "#33200f", "#e8c87e", "#1f150e", "#f3ead9",
-    "linear-gradient(160deg,#241708,#6b4423 55%,#33200f)"),
+    "#0f2e2b", "#17453f", "#2dd4bf", "#102f2b", "#eafff8",
+    "linear-gradient(160deg,#0f2e2b,#17685c)", page2="split-rail"),
  _t("retro-geometric", "Retro Geometric",
-    "Best for warm, memorable family listings: deep brown gradient, chunky type, bronze shapes and arch-cropped photos.",
+    "Best for warm, memorable family listings: cream page, chunky type, orange shapes and arch-cropped photos.",
     "standard", "Archivo Black", "Poppins", "Poppins", "center", "dark-on-light",
-    "#2a1a0e", "#3a2410", "#e8c87e", "#2a1a0e", "#f7f0df",
-    "linear-gradient(135deg,#2a1a0e,#4a2c14 55%,#33200f)",
-    price_bg="#d9a441"),  # light bronze price pill in retro-geometric.css
+    "#fff6e5", "#fde8c8", "#c2410c", "#fff6e5", "#3d2b1f",
+    "linear-gradient(135deg,#e8930c,#d97706)",
+    price_bg="#e8930c", page2="retro-arch"),
  _t("swiss-grid", "Swiss Grid",
-    "Best for clean modern listings: black gradient, strict flush-left grid, oversized bronze numerals.",
+    "Best for clean modern listings: white page, strict flush-left grid, black type and one red accent.",
     "standard", "Inter", "Inter", "Bebas Neue", "left", "accent",
-    "#0e0d0c", "#1c1917", "#e8c87e", "#12100e", "#f5f0e6",
-    "linear-gradient(180deg,#0e0d0c,#1c1917 60%,#241c14)"),
+    "#ffffff", "#eeeeee", "#b91c1c", "#ffffff", "#141414",
+    "linear-gradient(180deg,#ffffff,#eeeeee)", page2="swiss-table"),
  _t("organic-handmade", "Organic Handmade",
-    "Best for farmhouses and garden homes: dark kraft-brown gradient, hand-written labels and taped-photo frames.",
+    "Best for farmhouses and garden homes: sage-cream page, hand-written labels and taped-photo frames.",
     "standard", "Cormorant Garamond", "Inter", "Caveat", "center", "accent",
-    "#2e2013", "#3d2c1a", "#e8c87e", "#33240f", "#f3ead9",
-    "linear-gradient(135deg,#2e2013,#45301b 60%,#382712)"),
+    "#f7f3e8", "#e3ead2", "#3f5c26", "#f7f3e8", "#2f3d24",
+    "linear-gradient(135deg,#e3ead2,#c9d8ae)", page2="organic-dashed"),
  _t("cinematic-fullbleed", "Cinematic Full-Bleed",
-    "Best for homes with one great photo: the photo fills the cover under a gradient scrim, thin spaced type below.",
+    "Best for homes with one great photo: the photo fills the cover under a dark scrim, thin spaced type below.",
     "cinematic", "Inter", "Inter", "Inter", "left", "white",
-    "#0d0a07", "#1f150e", "#e8c87e", "#120d08", "#f5efe4",
-    "linear-gradient(to top,rgba(18,13,8,.88),rgba(18,13,8,.35) 42%,rgba(18,13,8,0))"),
+    "#101010", "#1e1e1e", "#eab308", "#121212", "#f5f5f4",
+    "linear-gradient(to top,rgba(10,10,10,.88),rgba(10,10,10,.35) 42%,rgba(10,10,10,0))",
+    page2="cine-dark"),
  _t("infographic-flow", "Infographic Flow",
-    "Best for detail-rich listings: charcoal-brown gradient, big bronze numbers in a flow strip, photo and stats in sequence.",
+    "Best for detail-rich listings: pale sky-blue page, big blue numbers in a flow strip, photo and stats in sequence.",
     "infographic", "Montserrat", "Inter", "Montserrat", "left", "accent",
-    "#191008", "#2e2015", "#e8c87e", "#1f150e", "#f3ead9",
-    "linear-gradient(90deg,#191008,#2e2015 60%,#241708)"),
+    "#f0f7ff", "#d7e9fb", "#0369a1", "#f0f7ff", "#12304d",
+    "linear-gradient(90deg,#0369a1,#0284c7)", page2="info-flow"),
  _t("luxury-classic", "Luxury Classic",
     "Best for premium houses: black-to-bronze gradient, thin gold double border, small caps and centred serif type.",
     "standard", "Cormorant Garamond", "Inter", "Inter", "center", "accent",
     "#0f0d0a", "#241a0f", "#e8c87e", "#14100b", "#f5eeda",
-    "linear-gradient(135deg,#0f0d0a,#241a0f 60%,#33240f)"),
+    "linear-gradient(135deg,#0f0d0a,#241a0f 60%,#33240f)",
+    page2="luxury-frame"),
  _t("neo-brutalist", "Neo-Brutalist Collage",
-    "Best for bold modern listings: charcoal gradient, cream sticker cards, thick outlines and hard bronze shadows.",
+    "Best for bold modern listings: cream page, thick black outlines, amber stickers and hard shadows.",
     "standard", "Archivo Black", "Inter", "Inter", "left", "dark-on-light",
-    "#17130f", "#2b2118", "#e8c87e", "#1c1610", "#f7f0df",
-    "linear-gradient(135deg,#17130f 0%,#2b2118 50%,#3a2817 100%)",
-    price_bg="#d9a441"),  # light bronze price sticker in neo-brutalist.css
+    "#fffdf5", "#fde68a", "#b45309", "#fffdf5", "#171410",
+    "linear-gradient(135deg,#fde68a,#e8930c)",
+    price_bg="#e8930c", page2="brutalist"),
  _t("sidebar-navigator", "Sidebar Navigator",
-    "Best for longer brochures: dark gradient pages with a bronze sidebar numbering every section.",
+    "Best for longer brochures: deep plum pages with a violet sidebar numbering every section.",
     "sidebar", "Montserrat", "Inter", "Inter", "left", "gradient-text",
-    "#1f150e", "#2a1d12", "#e8c87e", "#1a120b", "#f3ead9",
-    "linear-gradient(90deg,#e8c87e,#d9a441)"),
+    "#241038", "#381a57", "#c084fc", "#1e0f31", "#f3eaff",
+    "linear-gradient(90deg,#d8b4fe,#c084fc)", page2="sidebar-list"),
 ]
 
 TEMPLATE_IDS = tuple(t["id"] for t in BUILTIN_TEMPLATES)
@@ -155,6 +160,7 @@ def template_meta(t: dict) -> dict:
             "colors": dict(t["colors"]), "paper": t["paper"], "ink": t["ink"],
             "gradient": t["gradient"], "align": t["align"],
             "price_style": t["price_style"], "price_bg": t.get("price_bg"),
+            "page2": t.get("page2", "hairline"),
             "head_font": t["head_font"],
             "body_font": t["body_font"], "label_font": t["label_font"],
             "fonts": fonts, "font": t["font"]}
@@ -242,6 +248,144 @@ def qr_data_uri(text: str) -> str:
     buf = io.BytesIO()
     segno.make(text, error="m").save(buf, kind="png", scale=6, border=1)
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+# ---------- OpenStreetMap location map ----------
+# The OSM embed iframe painted BLANK in the PDF/page render (proven in
+# evidence map-page render, 2026-12-27), so no iframe ships. Instead a
+# SINGLE static tile (zoom 15) is fetched server-side from the fixed
+# tile.openstreetmap.org host with an identifying User-Agent, cached on
+# disk, and embedded as a data URI with a marker pin at the exact tile
+# fraction + printed credit. One tile per brochure location, cached and
+# reused -- no bulk scraping/prefetching. Only with valid known
+# coordinates; any fetch failure / unknown coords omits the picture
+# (address + marker link + credit still ship), never a guessed pin.
+OSM_CREDIT = "© OpenStreetMap contributors"
+OSM_TILE_ZOOM = 15
+OSM_TILE_UA = ("PropertyBrochure/" + config.VERSION +
+               " (desktop brochure maker; "
+               "https://www.openstreetmap.org/copyright)")
+
+def _tile_fraction(lat, lng, zoom=OSM_TILE_ZOOM):
+    """Slippy-map tile x/y floats for lat/lng at zoom."""
+    n = 2 ** zoom
+    x = (lng + 180.0) / 360.0 * n
+    lat_rad = math.radians(max(-85.05112878, min(85.05112878, lat)))
+    y = (1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n
+    return (min(max(x, 0.0), n - 1e-9), min(max(y, 0.0), n - 1e-9))
+
+def osm_tile_url(lat, lng, zoom=OSM_TILE_ZOOM) -> str:
+    coords = valid_coords(lat, lng)
+    if not coords:
+        return ""
+    x, y = _tile_fraction(coords[0], coords[1], zoom)
+    return (f"https://tile.openstreetmap.org/{zoom}/"
+            f"{int(x)}/{int(y)}.png")
+
+def _fetch_osm_tile(url: str) -> bytes:
+    """Fetch one tile from the fixed OSM host. Raises on any problem;
+    caller omits the picture. Fixed host only, TLS verified, capped
+    size, PNG checked. The operator's own proxy env is honoured (this
+    is a fixed public host, unlike an org-chosen AI endpoint)."""
+    import urllib.request
+    if not url.startswith("https://tile.openstreetmap.org/"):
+        raise ValueError("tile host not allowed")
+    req = urllib.request.Request(url, headers={"User-Agent": OSM_TILE_UA})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = resp.read(512 * 1024 + 1)
+    if len(data) > 512 * 1024 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("tile is not a PNG within size cap")
+    return data
+
+_tile_failures: dict = {}  # url -> monotonic time; avoid 8s offline stall per build
+
+def osm_map_picture(lat, lng, fetcher=None, cache_dir=None):
+    """{data_uri, pin_left_pct, pin_top_pct, credit} or None.
+
+    None when coordinates are unknown/invalid or the tile cannot be
+    fetched -- the brochure then shows address + link + credit only.
+    `fetcher(url)->bytes` is injectable for tests. Tiles are cached on
+    disk under DATA_DIR/osm-tiles and reused across brochures."""
+    coords = valid_coords(lat, lng)
+    if not coords:
+        return None
+    if os.environ.get("BROCHURE_OSM_TILE", "1") == "0" and fetcher is None:
+        return None
+    x, y = _tile_fraction(coords[0], coords[1])
+    tx, ty = int(x), int(y)
+    url = osm_tile_url(coords[0], coords[1])
+    cache = (Path(cache_dir) if cache_dir else
+             config.DATA_DIR / "osm-tiles") / \
+        f"{OSM_TILE_ZOOM}-{tx}-{ty}.png"
+    data = None
+    try:
+        if cache.exists():
+            cached = cache.read_bytes()
+            if cached.startswith(b"\x89PNG\r\n\x1a\n"):
+                data = cached
+    except Exception:
+        data = None
+    if data is None:
+        # Tests / offline mode: no external downloads at all (cached
+        # tiles above still embed). An injected fetcher always runs.
+        if fetcher is None and \
+                os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") != "1":
+            return None
+        if fetcher is None:
+            import time as _time
+            failed_at = _tile_failures.get(url, 0)
+            if _time.monotonic() - failed_at < 600:
+                return None
+        try:
+            data = (fetcher or _fetch_osm_tile)(url)
+        except Exception:
+            if fetcher is None:
+                import time as _time
+                _tile_failures[url] = _time.monotonic()
+            return None
+        if not data or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(cache)
+        except Exception:
+            pass  # cache is an optimisation; picture still embeds
+    return {"data_uri": "data:image/png;base64," +
+            base64.b64encode(data).decode(),
+            "pin_left_pct": round((x - tx) * 100, 2),
+            "pin_top_pct": round((y - ty) * 100, 2),
+            "credit": OSM_CREDIT, "tile_url": url}
+
+def valid_coords(lat, lng):
+    """(lat, lng) floats when both are real, in-range and not 0,0 (the
+    classic missing-data sentinel); else None."""
+    try:
+        la, ln = float(lat), float(lng)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= la <= 90 and -180 <= ln <= 180):
+        return None
+    if la == 0 and ln == 0:
+        return None
+    return (la, ln)
+
+def osm_embed_url(lat, lng, span=0.012) -> str:
+    """Official openstreetmap.org embed URL centred on the marker."""
+    coords = valid_coords(lat, lng)
+    if not coords:
+        return ""
+    la, ln = coords
+    bbox = f"{ln - span:.6f},{la - span / 2:.6f},{ln + span:.6f},{la + span / 2:.6f}"
+    return ("https://www.openstreetmap.org/export/embed.html?bbox=" + bbox
+            + f"&layer=mapnik&marker={la:g},{ln:g}")
+
+def osm_link_url(lat, lng) -> str:
+    coords = valid_coords(lat, lng)
+    if not coords:
+        return ""
+    return (f"https://www.openstreetmap.org/?mlat={coords[0]:.6f}"
+            f"&mlon={coords[1]:.6f}#map=15/{coords[0]:.6f}/{coords[1]:.6f}")
 
 def _v(fields, k):
     f = (fields or {}).get(k) or {}
@@ -477,6 +621,18 @@ def _defaults_css(paper, ink, secondary, accent, template_id=""):
 .brochure .features-grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:2.5mm}}
 .brochure[data-layout=digital] .page{{height:1350px;overflow:hidden}}
 .brochure .feature{{list-style:none}}
+.brochure .detail-page .page-body,.brochure .gallery-page .page-body{{min-height:0;overflow:hidden}}
+.brochure .map-wrap{{margin-top:3mm}}
+.brochure .map-frame{{width:100%;height:62mm;border:1px solid rgba(128,128,128,.45);border-radius:2.5mm;display:block;background:#e8eef2}}
+.brochure[data-layout=digital] .map-frame{{height:420px}}
+/* Square tile shown square (no cover-crop) so the pin % is exact. */
+.brochure .map-picture-wrap{{position:relative;width:fit-content;max-width:100%;margin:2mm auto 0;border:1px solid rgba(128,128,128,.45);border-radius:2.5mm;overflow:hidden}}
+.brochure .map-picture{{width:62mm;height:62mm;display:block}}
+.brochure[data-layout=digital] .map-picture{{width:420px;height:420px}}
+.brochure .map-pin{{position:absolute;width:22px;height:30px;margin-left:-11px;margin-top:-30px;pointer-events:none}}
+.brochure .map-credit{{font-size:8.5pt;margin-top:1.5mm;opacity:.85}}
+.brochure .map-credit a{{color:inherit;text-decoration:underline}}
+.brochure .qr{{background:#fff;padding:2.2mm;object-fit:contain}}
 """
 
 # Safety layer applied AFTER the theme CSS: only contrast/legibility
@@ -543,11 +699,19 @@ def _wa_number(raw) -> str:
 
 def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path | None = None,
                captions: list[str] | None = None) -> str:
-    fields = prop.fields or {}; settings = brochure.settings or {}
-    lang = brochure.language or "en"; rtl = lang.startswith("ur")
+    # Stored JSON can carry wrong types (restored backups, older
+    # clients, hand-edited settings): rendering must degrade to the
+    # defaults, never 500 and leave the brochure permanently broken.
+    fields = prop.fields if isinstance(getattr(prop, "fields", None), dict) else {}
+    settings = brochure.settings if isinstance(
+        getattr(brochure, "settings", None), dict) else {}
+    lang = str(brochure.language or "en"); rtl = lang.startswith("ur")
     tmpl = get_template(brochure.template_id)  # unknown/legacy -> default design
     _pc = (profile.get("colors") if isinstance(profile, dict) else getattr(profile, "colors", None)) or {}
-    colors = {**tmpl["colors"], **_pc, **(settings.get("colors") or {})}
+    if not isinstance(_pc, dict):
+        _pc = {}
+    _sc = settings.get("colors")
+    colors = {**tmpl["colors"], **_pc, **(_sc if isinstance(_sc, dict) else {})}
     colors = {k: _safe_color(v, tmpl["colors"].get(k, "#111111")) for k, v in colors.items()}
     paper = tmpl.get("paper", "#ffffff"); ink = tmpl.get("ink", "#1a1a1a")
     # If the company supplied brand colours, the accent is contrast-corrected
@@ -572,8 +736,13 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     label_font = font_stack(tmpl["label_font"])
     if rtl:  # Nastaliq override for every role in Urdu brochures
         head = body_font = label_font = "'Noto Nastaliq Urdu','Noto Sans Arabic',serif"
-    blocks = settings.get("blocks") or ["cover","hero","stats","overview","specs","features","description","gallery","map-address","qr","contact"]
-    order = settings.get("block_order") or blocks
+    _default_blocks = ["cover","hero","stats","overview","specs","features","description","gallery","map-address","qr","contact"]
+    blocks = settings.get("blocks")
+    if not isinstance(blocks, list) or not all(isinstance(b, str) for b in blocks):
+        blocks = list(_default_blocks)
+    order = settings.get("block_order")
+    if not isinstance(order, list) or not all(isinstance(b, str) for b in order):
+        order = blocks
     # The app UI names the location block "map"; the renderer historically
     # used "map-address". Accept both so the Location section can render.
     _alias = {"map": "map-address"}
@@ -588,13 +757,18 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     title_verified = bool((fields.get("title") or {}).get("verified_by_user")) \
         if isinstance(fields.get("title"), dict) else False
     gen_title = generated_title(fields, lang)
-    title = settings.get("title_override") or \
+    _title_override = settings.get("title_override")
+    title = (_title_override if isinstance(_title_override, str) else "") or \
         (existing_title if title_verified and existing_title else "") or \
         gen_title or existing_title or ("پراپرٹی" if rtl else "Property")
     # Never print description_original: it is the source listing text and
     # routinely carries the previous agency's phone/name. Use the cleaned
     # description, else a description derived from the verified fields.
-    desc = settings.get("description_override") or _v(fields, "description_clean") or ""
+    _desc_override = settings.get("description_override")
+    desc = (_desc_override if isinstance(_desc_override, str) else "") \
+        or _v(fields, "description_clean") or ""
+    if not isinstance(desc, str):
+        desc = str(desc)
     if not desc:
         try:
             from .parser import generate_description
@@ -682,10 +856,14 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
     for item in (getattr(prop, "extra_specs", None) or []):
         if isinstance(item, dict) and item.get("label") and item.get("value"):
             specs.append((str(item["label"]), str(item["value"])))
-    features = [f.get("value") if isinstance(f, dict) else f for f in (prop.features or [])]
-    amenities = [f.get("value") if isinstance(f, dict) else f for f in (prop.amenities or [])]
-    nearby = [f.get("value") if isinstance(f, dict) else f
-              for f in (getattr(prop, "nearby", None) or [])]
+    def _feat_list(items):
+        if not isinstance(items, list):
+            return []
+        return [str(f.get("value")) if isinstance(f, dict) and f.get("value") is not None
+                else str(f) for f in items if f]
+    features = _feat_list(getattr(prop, "features", None))
+    amenities = _feat_list(getattr(prop, "amenities", None))
+    nearby = _feat_list(getattr(prop, "nearby", None))
     nearby = [f for f in nearby if f]
     all_feats = [f for f in features + amenities if f]
     # --- Company profile: mandatory auto-placement on every brochure ---
@@ -697,11 +875,17 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
                  ("name","tagline","phones","whatsapp","email","address","website","social","colors","font","footer")}
     vis = {"logo":True,"name":True,"tagline":True,"phone":True,"whatsapp":True,"email":True,
            "address":True,"website":True,"socials":True,"qr":True}
-    vis.update(settings.get("contact_visibility") or {})
+    _vis = settings.get("contact_visibility")
+    if isinstance(_vis, dict):
+        vis.update({k: bool(v) for k, v in _vis.items() if k in vis})
     tagline = settings.get("tagline_override") or P.get("tagline") or ""
+    if not isinstance(tagline, str):
+        tagline = str(tagline)
     if tagline and P.get("name") and str(tagline).strip().lower() == str(P["name"]).strip().lower():
         tagline = ""  # never print the company name twice as its own tagline
-    phones = [str(x) for x in (P.get("phones") or []) if x]
+    _phones = P.get("phones")
+    phones = [str(x) for x in _phones if x] if isinstance(_phones, list) \
+        else ([str(_phones)] if _phones else [])
     socials = P.get("social") or {}
     if isinstance(socials, dict):
         social_items = [f"{k}: {v}" for k, v in socials.items() if v]
@@ -732,6 +916,8 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
         elif P.get("website"): qr_target = str(P["website"])
         elif prop.source_url: qr_target = prop.source_url
     footer = settings.get("footer_override") or settings.get("footer") or P.get("footer") or ""
+    if not isinstance(footer, str):
+        footer = str(footer)
     # Footer text that merely repeats the company name/tagline is dropped.
     if footer and str(footer).strip().lower() in {
             str(P.get("name") or "").strip().lower(), str(tagline).strip().lower()}:
@@ -830,11 +1016,36 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
         return (f'<section class="block {cls}"><h2 class="block-title">{esc(head)}</h2>'
                 f'<p>{esc(text)}</p></section>')
     def location_block():
-        if not (loc and "map-address" in enabled): return ""
-        lat, lng = _v(fields, "latitude"), _v(fields, "longitude")
-        coords = f"<p>{esc(lat)}, {esc(lng)}</p>" if lat and lng else ""
+        if "map-address" not in enabled: return ""
+        coords = valid_coords(_v(fields, "latitude"), _v(fields, "longitude"))
+        if not loc and not coords: return ""
+        # Marker link only from known coordinates (never guessed from the
+        # address text); no blank map box is ever printed.
+        map_html = ""
+        if coords and settings.get("map", True) is not False:
+            pic = osm_map_picture(coords[0], coords[1])
+            picture = ""
+            if pic:
+                picture = (
+                    f'<div class="map-picture-wrap">'
+                    f'<img class="map-picture" src="{pic["data_uri"]}" '
+                    f'alt="{"جائیداد کے مقام کا نقشہ" if rtl else "Map of the property location"}">'
+                    f'<svg class="map-pin" style="left:{pic["pin_left_pct"]}%;'
+                    f'top:{pic["pin_top_pct"]}%" viewBox="0 0 24 32" '
+                    f'aria-hidden="true"><path d="M12 0C5.4 0 0 5.4 0 12c0 9 '
+                    f'12 20 12 20s12-11 12-20C24 5.4 18.6 0 12 0z" '
+                    f'fill="#c0392b" stroke="#ffffff" stroke-width="1.5"/>'
+                    f'<circle cx="12" cy="12" r="4.5" fill="#ffffff"/></svg>'
+                    f'</div>')
+            map_html = (
+                picture +
+                f'<p class="map-link"><a href="{esc(osm_link_url(*coords))}">'
+                f'{"نقشے پر مقام دیکھیں" if rtl else "View location on OpenStreetMap"}'
+                f'</a></p>'
+                f'<p class="map-credit">{esc(OSM_CREDIT)}</p>')
+        addr = f'<p>{esc(loc)}</p>' if loc else ""
         return (f'<section class="block address-block"><h2 class="block-title">{esc(H["location"])}</h2>'
-                f'<p>{esc(loc)}</p>{coords}</section>')
+                f'{addr}{map_html}</section>')
     _cap_by_path = {}
     if captions:
         for _p, _c in zip(image_files, captions):
@@ -957,20 +1168,31 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
         if _loc_html: sections.append(("map-address", _loc_html))
         sections.sort(key=lambda kv: _ord("specs") + 0.5 if kv[0] == "area" else _ord(kv[0]))
         # Rough millimetre estimate of the details content.
-        _sec_mm = {"specs": (67 if specs_photo else 0) + len(specs) * 10 + 20,
-                   "area": 58,
-                   "features": ((len(all_feats) + 1) // 2 + (len(nearby) + 1) // 2) * 15 + 40,
-                   "description": min(len(desc), 4000) / 38 + 20,
-                   "map-address": 35}
+        # Estimates include block titles/margins and the page footer.
+        # The old 230mm fill let Bold Poster's area table run into the
+        # footer; usable detail height is ~245mm, so split at 202mm.
+        _has_map = bool(valid_coords(_v(fields, "latitude"),
+                                     _v(fields, "longitude")))
+        # Card/frame page-2 variants and narrow columns run taller.
+        _p2f = {"grid-cards": 1.12, "info-flow": 1.12, "soft-cards": 1.1,
+                "organic-dashed": 1.12, "brutalist": 1.12,
+                "luxury-frame": 1.3, "sidebar-list": 1.18,
+                "magazine-cols": 1.1, "retro-arch": 1.32}.get(
+                    tmpl.get("page2", ""), 1.0)
+        _sec_mm = {"specs": ((60 if specs_photo else 0) + len(specs) * 9 + 20) * _p2f,
+                   "area": 56 * _p2f,
+                   "features": (((len(all_feats) + 1) // 2 + (len(nearby) + 1) // 2) * 13 + 40) * _p2f,
+                   "description": (min(len(desc), 4000) / 30 + 20) * _p2f,
+                   "map-address": 84 if _has_map else 36}
         _est_mm = sum(_sec_mm.get(k, 20) for k, _ in sections)
         detail_pages = []
-        if _est_mm > 230 and len(sections) > 1:
+        if _est_mm > 202 and len(sections) > 1:
             # Partition the ordered sections across pages, preserving the
             # user's block order: start a new page when the estimate fills.
             cur, acc = [], 0.0
             for k, h in sections:
                 need = _sec_mm.get(k, 20)
-                if cur and acc + need > 230:
+                if cur and acc + need > 202:
                     detail_pages.append(cur); cur, acc = [], 0.0
                 cur.append(h); acc += need
             if cur: detail_pages.append(cur)
@@ -986,7 +1208,7 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
             gallery_imgs = []
         for dp in detail_pages:
             if dp:
-                pages.append(("details", '<div class="page detail-page"><div class="page-body">'
+                pages.append(("details", f'<div class="page detail-page p2-{tmpl.get("page2", "hairline")}"><div class="page-body">'
                               + "".join(dp) + "</div>"))
         # Gallery pages: balanced chunks of at most 4 so the last page is
         # never a single small photo (5 -> 3+2, 14 -> 4+4+3+3, ...).
@@ -997,7 +1219,7 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
             for i in range(n_pages):
                 size = base + (1 if i < extra else 0)
                 chunk = gallery_imgs[idx:idx + size]; idx += size
-                pages.append(("gallery", '<div class="page gallery-page"><div class="page-body">'
+                pages.append(("gallery", f'<div class="page gallery-page p2-{tmpl.get("page2", "hairline")}"><div class="page-body">'
                               + gallery_block(chunk) + "</div>"))
 
     # Closing: dedicated Contact Us page only when there is real contact
@@ -1041,7 +1263,8 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
                 f".brochure{{--font-display:{head}}}"
                 f"body{{color:{ink}}}")
     bleed = "@page{margin:0}"
-    _brand = {k: _safe_color(v) for k, v in {**_pc, **(settings.get("colors") or {})}.items()}
+    _brand = {k: _safe_color(v) for k, v in
+              {**_pc, **(_sc if isinstance(_sc, dict) else {})}.items()}
     if _brand.get("accent"):
         _brand = {**_brand, "accent": ensure_contrast(_brand["accent"], paper)}
     brand_style = "".join(f"--brand-{k}:{v};" for k, v in _brand.items()
@@ -1064,23 +1287,47 @@ def build_html(brochure, prop, profile, image_files: list[Path], logo_file: Path
             f'data-layout="{esc(brochure.layout)}" data-template="{tmpl["id"]}" '
             f'data-structure="{structure}" style="{brand_style}">{"".join(pages)}</body></html>')
 
+_render_executor = None
+
 def render(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str) -> list[Path]:
-    """Render via Playwright Chromium: pdf (A4/digital), png/jpg page images. Returns files."""
-    from playwright.sync_api import sync_playwright
+    """Render via Playwright Chromium: pdf (A4/digital), png/jpg page images.
+
+    Always on one dedicated render thread holding the warm browser
+    (driver+Chromium started once, see browser.warm_browser): a warm
+    Playwright driver keeps its event loop alive in its thread, so
+    rendering in the caller's thread would break any later sync
+    Playwright use there (e.g. extraction's fresh-browser fetch in the
+    job-runner thread). Renders serialise on that thread -- fine for a
+    single-user desktop app, and it bounds Chromium instances to one.
+    Waits for load + document.fonts.ready instead of
+    networkidle+400ms: all assets are local file/data URIs."""
+    global _render_executor
+    if _render_executor is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _render_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="brochure-render")
+    return _render_executor.submit(
+        _render_impl, html_text, out_dir, stem, layout, fmt).result()
+
+def _render_impl(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str) -> list[Path]:
+    from .browser import warm_browser
     out_dir.mkdir(parents=True, exist_ok=True)
     html_path = out_dir / f"{stem}.html"
     html_path.write_text(html_text)
     files = []
-    with sync_playwright() as pw:
-        from .browser import launch_chromium
-        browser = launch_chromium(pw)
+    with warm_browser() as browser:
+        page = None
         try:
             if layout == "digital":
                 page = browser.new_page(viewport={"width": 1080, "height": 1350}, device_scale_factor=2)
             else:
                 page = browser.new_page(viewport={"width": 794, "height": 1123}, device_scale_factor=2)
-            page.goto(html_path.as_uri(), wait_until="networkidle", timeout=60000)
-            page.wait_for_timeout(400)
+            page.goto(html_path.as_uri(), wait_until="load", timeout=60000)
+            try:
+                page.evaluate(
+                    "async () => { await document.fonts.ready; return true; }")
+            except Exception:
+                pass  # fonts are local; render proceeds regardless
             if fmt == "pdf":
                 pdf_path = out_dir / f"{stem}.pdf"
                 if layout == "digital":
@@ -1102,5 +1349,9 @@ def render(html_text: str, out_dir: Path, stem: str, layout: str, fmt: str) -> l
                                   quality=90 if fmt == "jpg" else None)
                     files.append(p)
         finally:
-            browser.close()
+            if page is not None:
+                try:
+                    page.close()
+                except Exception:
+                    pass
     return files

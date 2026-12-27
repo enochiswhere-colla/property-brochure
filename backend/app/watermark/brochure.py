@@ -18,7 +18,9 @@ from .core import (
     paste_logo,
 )
 
-AI_RECOMMENDED_MESSAGE = "AI clean recommended — download in Settings"
+AI_RECOMMENDED_MESSAGE = ("AI clean recommended — the AI model is "
+                          "included with the app; if it is missing or "
+                          "damaged, repair/reinstall the app")
 
 # Only images with a clear right to edit may be cleaned. Everything else is
 # returned untouched and flagged, so a brochure pipeline never silently
@@ -92,14 +94,27 @@ def prepare_property_image(
     })
     if report["ai_recommended"]:
         report["ai_recommended_message"] = AI_RECOMMENDED_MESSAGE
-    if not report["detected"]:
+    classification = report.get("classification") or {}
+    if not report["detected"] and classification.get("category") == "clean":
         report.update({
             "action": "no_watermark_found",
             "usable_for_brochure": True,
             "message": "No clear watermark/logo was found; the original image is brochure-ready.",
         })
         result = bgr
-    elif report["confidence"] >= float(confidence_threshold):
+    elif not report["detected"]:
+        # Detector silence is not proof of clean: the suspect scan
+        # still found overlay evidence (clean_candidate), so hold
+        # for review instead of auto-using a possibly marked photo.
+        report.update({
+            "action": "low_confidence_hold",
+            "usable_for_brochure": False,
+            "message": "No clear watermark/logo was confirmed, but overlay "
+                       "evidence remains; the original image is kept for review.",
+        })
+        result = bgr
+    elif report["verified_clean"] and \
+            report["confidence"] >= float(confidence_threshold):
         report.update({
             "action": "cleaned",
             "usable_for_brochure": True,

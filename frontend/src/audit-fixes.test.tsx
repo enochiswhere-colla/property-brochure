@@ -164,29 +164,22 @@ describe('manual form validation + new inputs', () => {
   });
 });
 
-describe('paste TEXT/HTML toggle', () => {
-  it('auto-detects until the user chooses, then never overrides', async () => {
+describe('smart box paste kind auto-detect (no duplicate paste tab)', () => {
+  it('HTML in the smart box routes as html, plain listing text as text', async () => {
     apiMock.mockImplementation(async (path: string) => {
       if (path === '/profiles' || path === '/templates') return [];
       if (path === '/extract/paste') return {property};
       return property;
     });
     renderCreate('/create?mode=paste');
-    const box = screen.getByLabelText('Paste the listing text', {selector: 'textarea'});
-    fireEvent.change(box, {target: {value: '<div><h1>House</h1></div>'}});
-    expect(screen.getByRole('button', {name: 'HTML'}))
-      .toHaveAttribute('aria-pressed', 'true');
-    // User explicitly chooses TEXT; typing more HTML must not flip it back.
-    fireEvent.click(screen.getByRole('button', {name: 'TEXT'}));
-    fireEvent.change(box, {target: {value: '<div>more</div>'}});
-    expect(screen.getByRole('button', {name: 'TEXT'}))
-      .toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText(/You chose TEXT/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', {name: 'Continue'}));
+    const box = screen.getByLabelText('Add a property', {selector: 'textarea'});
+    fireEvent.change(box, {target: {value: '<div><h1>House</h1><img src="https://cdn.example.com/1.jpg"></div>'}});
+    expect(screen.getByText(/web page \(HTML\)/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', {name: 'Read this'}));
     await waitFor(() => expect(apiMock.mock.calls
       .some(([p]) => p === '/extract/paste')).toBe(true));
     const call = apiMock.mock.calls.find(([p]) => p === '/extract/paste')!;
-    expect(JSON.parse(call[1].body).kind).toBe('text');
+    expect(JSON.parse(call[1].body).kind).toBe('html');
   });
 });
 

@@ -1,6 +1,13 @@
 """Deterministic EN/Urdu rule parser. Never invents: only values matched in text."""
+import bisect
 import re
+from functools import lru_cache
 from .utils import normalize_digits, field, format_pkr, format_money, area_conversions
+
+
+@lru_cache(maxsize=256)
+def _compiled(pat):
+    return re.compile(r"(?:" + pat + r")", re.I)
 
 NUM = r"(\d+(?:\.\d+)?)"
 # Comma-grouped numbers ("1,450", "2,40,00,000") must be read whole: a bare
@@ -363,7 +370,7 @@ def _room_assignments(text, specs):
     labels = []  # (start, end, field)
     for field_name, pats in specs.items():
         for pat in pats:
-            for m in re.finditer(r"(?:" + pat + r")", t, re.I):
+            for m in _compiled(pat).finditer(t):
                 labels.append((m.start(), m.end(), field_name))
     # Drop overlapping label matches, keeping the longest at each start.
     labels.sort(key=lambda x: (x[0], -(x[1] - x[0])))
@@ -377,41 +384,61 @@ def _room_assignments(text, specs):
     numbers = []  # (start, end, value)
     for m in re.finditer(r"(?<![\d.])(\d+)\+\d+(?![\d.])", t):
         numbers.append((m.start(), m.end(), float(m.group(1))))
-    taken = [(s, e) for s, e, _v in numbers]
+    # Both scans run left-to-right, so a moving pointer replaces the
+    # old any()-over-all-ranges check (quadratic on long pasted text:
+    # a 50 KB repeated listing took ~19 s in this function alone).
+    taken = sorted((s, e) for s, e, _v in numbers)
+    ti = 0
     for m in re.finditer(r"(?<![\d.+])(?:\d+(?:\.\d+)?|" + words + r")(?!\d|\.\d)", t, re.I):
-        if any(s <= m.start() < e for s, e in taken):
+        while ti < len(taken) and taken[ti][1] <= m.start():
+            ti += 1
+        if ti < len(taken) and taken[ti][0] <= m.start() < taken[ti][1]:
             continue
         v = _num(m.group(0))
         if v is not None:
             numbers.append((m.start(), m.end(), v))
     numbers.sort()
 
+    # Labels are non-overlapping and sorted, numbers are sorted: the
+    # only label that can be adjacent to a number is its nearest
+    # neighbour on each side (any farther label's gap contains the
+    # nearer label's letters, so it can never be a bare [ \t:\-]* gap).
+    # Bisect to that neighbour instead of scanning every label/number
+    # pair — same assignments, linearithmic instead of quadratic.
+    label_starts = [ls for ls, _le, _f in labels]
+    label_ends = [le for _ls, le, _f in labels]
+    num_starts = [ns for ns, _ne, _v in numbers]
+    num_ends = [ne for _ns, ne, _v in numbers]
+    _gap_colon = re.compile(r"[ \t:\-]*")
+    _gap_space = re.compile(r"[ \t]*")
+
     def label_before(ns):
-        best = None
-        for ls, le, f in labels:
-            if le <= ns and re.fullmatch(r"[ \t:\-]*", t[le:ns]):
-                if best is None or le > best[1]:
-                    best = (ls, le, f)
-        return best
+        i = bisect.bisect_right(label_ends, ns) - 1
+        if i < 0:
+            return None
+        lab = labels[i]
+        return lab if _gap_colon.fullmatch(t[lab[1]:ns]) else None
 
     def label_after(ne):
-        best = None
-        for ls, le, f in labels:
-            if ls >= ne and re.fullmatch(r"[ \t]*", t[ne:ls]):
-                if best is None or ls < best[0]:
-                    best = (ls, le, f)
-        return best
+        i = bisect.bisect_left(label_starts, ne)
+        if i >= len(labels):
+            return None
+        lab = labels[i]
+        return lab if _gap_space.fullmatch(t[ne:lab[0]]) else None
 
     def has_number_after(label):
-        return any(ns >= label[1] and re.fullmatch(r"[ \t:\-]*", t[label[1]:ns])
-                   for ns, _ne, _v in numbers)
+        i = bisect.bisect_left(num_starts, label[1])
+        return i < len(numbers) and bool(
+            _gap_colon.fullmatch(t[label[1]:numbers[i][0]]))
 
     def has_number_before(label):
-        return any(ne <= label[0] and re.fullmatch(r"[ \t]*", t[ne:label[0]])
-                   for _ns, ne, _v in numbers)
+        i = bisect.bisect_right(num_ends, label[0]) - 1
+        return i >= 0 and bool(_gap_space.fullmatch(t[numbers[i][1]:label[0]]))
 
     out = {}
     for ns, ne, v in numbers:
+        if len(out) >= len(specs):
+            break  # every field assigned; later numbers change nothing
         before = label_before(ns)
         after = label_after(ne)
         chosen = None
@@ -445,6 +472,127 @@ def _room_assignments(text, specs):
 ROOM_RANGES = {"bedrooms": 30, "bathrooms": 30, "kitchens": 10, "floors": 20,
                "parking": 50, "lounges": 10, "drawing_rooms": 10, "servant_rooms": 10}
 
+_ROOM_TOTAL_LABELS = {"bedrooms": r"bed(?:room)?s?", "bathrooms": r"bath(?:room)?s?",
+                      "kitchens": r"kitchens?"}
+
+
+_FLOOR_MARKER = re.compile(
+    r"\b(ground|first|second|third|fourth|upper|lower|basement|top)"
+    r"\s*(?:floor|storey|story)?\b|\b(per)\s+floor\b", re.I)
+
+
+def per_floor_room_parts(text):
+    """Per-floor room counts: {field: [part, ...]}, one part per floor.
+
+    "Ground Floor: 2 Bedrooms, 2 Bathrooms" + "First Floor: 3
+    Bedrooms, 4 Bathrooms" -> bedrooms [2, 3], bathrooms [2, 4].
+    The same floor stated twice (chip list + description line) is
+    one part, not two. A floor heading on its own line ("Ground
+    Floor" then "2 Bedrooms" / "2 Bathrooms" chips) carries to the
+    lines under it. Within one sentence a floor marker carries to
+    following comma clauses ("Ground Floor: 2 Bedrooms, 2
+    Bathrooms" — both counts belong to the ground floor)."""
+    t = normalize_digits(text or "")
+    if not _FLOOR_MARKER.search(t):
+        return {}  # no per-floor breakdown mentioned at all
+    by_floor = {}  # floor label -> {field: count} (first value wins)
+    heading_floor, heading_ttl = None, 0
+    for line in t.splitlines():
+        stripped = line.strip()
+        # A heading that is not a floor ends the floor-chip section.
+        if re.match(r"(?i)(details|description|overview|features|"
+                    r"amenities|facilities|location|map|agent|contact)\b",
+                    stripped):
+            heading_floor, heading_ttl = None, 0
+        m_head = _FLOOR_MARKER.fullmatch(stripped.rstrip(":")) \
+            if stripped else None
+        if m_head:
+            heading_floor = (m_head.group(1) or m_head.group(2)).lower()
+            # Chips sit right under their floor heading; the heading
+            # must not claim room counts far below it (details rows).
+            heading_ttl = 8
+            continue
+        if heading_ttl > 0:
+            heading_ttl -= 1
+            if heading_ttl == 0:
+                heading_floor = None
+        for sentence in re.split(r"[.;]", line):
+            clauses = re.split(r",|\s+and\s+", sentence, flags=re.I)
+            sentence_floor = None
+            for clause in clauses:
+                m = _FLOOR_MARKER.search(clause)
+                if m:
+                    sentence_floor = (m.group(1) or m.group(2)).lower()
+                floor = sentence_floor or heading_floor
+                if not floor:
+                    continue
+                for name, pat in _ROOM_TOTAL_LABELS.items():
+                    mm = re.search(r"(\d+)\s*(?:" + pat + r")\b",
+                                   clause, re.I) or \
+                        re.search(r"(?:" + pat + r")\s*[:\-]?\s*(\d+)",
+                                  clause, re.I)
+                    if not mm:
+                        continue
+                    n = int(mm.group(1))
+                    if 0 < n <= ROOM_RANGES[name]:
+                        by_floor.setdefault(floor, {}).setdefault(name, n)
+    parts = {}
+    for floor_counts in by_floor.values():
+        for name, n in floor_counts.items():
+            parts.setdefault(name, []).append(n)
+    return parts
+
+
+def _per_floor_room_totals(text):
+    """Room totals from per-floor breakdowns and explicit totals.
+
+    "Ground floor 2 beds 2 baths, first floor 3 beds 3 baths" is
+    5 beds / 5 baths — not the first floor's 2. "Bedrooms: 2+3" is 5.
+    An explicitly stated total ("Bedrooms: 5", "total 5 bedrooms")
+    wins over the breakdown sum when both are given.
+    Returns {field: (total, original_text)}."""
+    t = normalize_digits(text or "")
+    out = {}
+    # Explicit sums: labelled "Bedrooms: 2+3", or "2+3 beds" in a
+    # per-floor/total context. A bare "4+1 bedrooms" is a configuration
+    # (4 bedrooms + 1 other room) and reads as 4, never summed.
+    for name, pat in _ROOM_TOTAL_LABELS.items():
+        m = re.search(r"(?:" + pat + r")[ \t]*[:\-][ \t]*"
+                      r"(\d+(?:[ \t]*\+[ \t]*\d+)+)", t, re.I)
+        if not m:
+            for cand in re.finditer(
+                    r"(\d+(?:[ \t]*\+[ \t]*\d+)+)[ \t]*(?:" + pat + r")\b",
+                    t, re.I):
+                line = t[t.rfind("\n", 0, cand.start()) + 1:
+                         t.find("\n", cand.end()) if "\n" in t[cand.end():]
+                         else len(t)]
+                if re.search(r"per\s+floor|floor|total", line, re.I):
+                    m = cand
+                    break
+        if m:
+            total = sum(int(x) for x in re.findall(r"\d+", m.group(1)))
+            if 0 < total <= ROOM_RANGES[name]:
+                out[name] = (total, m.group(0))
+    # Per-floor breakdown: parts sum to the total (one part per
+    # floor, so a floor stated twice is never double-counted).
+    for name, parts in per_floor_room_parts(t).items():
+        total = sum(parts)
+        if len(parts) >= 2 and name not in out \
+                and 0 < total <= ROOM_RANGES[name]:
+            out[name] = (total, "per-floor total")
+    # Explicit stated totals beat a breakdown sum.
+    for name, pat in _ROOM_TOTAL_LABELS.items():
+        m = re.search(r"\btotal\s+(?:of\s+)?(\d+)\s*(?:" + pat + r")\b", t, re.I) \
+            or re.search(r"\b(\d+)\s*(?:" + pat + r")\s+in\s+total\b", t, re.I) \
+            or re.search(r"(?m)^\s*(?:total\s+)?(?:" + pat + r")\s*[:\-]\s*(\d+)\s*$",
+                         t, re.I) \
+            or re.search(r"\btotal\s+(?:" + pat + r")\s*[:\-]?\s*(\d+)", t, re.I)
+        if m:
+            total = int(m.group(1))
+            if 0 < total <= ROOM_RANGES[name]:
+                out[name] = (total, m.group(0).strip())
+    return out
+
 def parse_rooms(text):
     out = {}
     specs = {"bedrooms": [r"bed(?:room)?s?", r"beds?", r"bhk", r"سونے کے کمرے", r"بیڈ ?روم", r"کمرے"],
@@ -458,6 +606,20 @@ def parse_rooms(text):
     for k, (v, orig) in _room_assignments(text, specs).items():
         if v is not None and 0 < v <= ROOM_RANGES[k]:
             out[k] = (v if k == "floors" and v != int(v) else int(v), orig)
+    # "Ground Floor: 2 Bedrooms" — the 2 is bedrooms, not floors.
+    _t = normalize_digits(text or "")
+    _explicit_floors = re.search(
+        r"\b(?:floors|storeys|stories|number of floors)\s*[:\-]?\s*\d"
+        r"|\b\d+\s*(?:floors|storeys|stories)\b"
+        r"|\b(?:double|triple|single)[-\s]storey\b", _t, re.I)
+    if "floors" in out and not _explicit_floors and re.search(
+            r"\b(?:ground|first|second|third|upper|lower|basement|top|per)"
+            r"\s*(?:floor|storey)?\b[^.\n]{0,30}\b\d+\s*(?:bed|bath)"
+            r"|\bfloor\s*[:\-]\s*\d+\s*(?:bed|bath)", _t, re.I):
+        del out["floors"]
+    # Per-floor breakdowns / explicit totals beat first-floor counts.
+    for k, (v, orig) in _per_floor_room_totals(text).items():
+        out[k] = (v, orig)
     # "parking for 2 cars"
     if "parking" not in out:
         m = re.search(r"parking\s+for\s+(?<![\d.])(\d+)", normalize_digits(text or ""), re.I)
@@ -605,6 +767,8 @@ def parse_text(text, source="pasted_text", source_ref=""):
     raw = _join_label_lines(text or ""); t = normalize_digits(raw)
     fields = {}; warnings = []
     def put(name, value, conf=0.8, unit=None, orig=""):
+        if name in ("agent_name", "agency_name") and is_junk_party_name(value):
+            return
         if value is not None and value != "":
             fields[name] = field(value, source, source_ref, conf, unit, orig or str(value))
     price = parse_price(t)
@@ -799,6 +963,22 @@ def parse_text(text, source="pasted_text", source_ref=""):
             elif stripped and not re.match(r"^[-•*✓]", stripped):
                 in_feats = False
     features, amenities, nearby = split_features(feats)
+    # Crore/Lakh price with no currency on a Pakistan-context listing
+    # (PK city, marla/kanal area, Pakistan/Urdu wording): fill PKR at
+    # low confidence and say so — a marked check, never a silent guess.
+    # Without that context the currency stays missing with its warning.
+    if price and "price_currency" not in fields \
+            and re.search(r"crore|lakh|lac|کروڑ|لاکھ", price.get("original") or "", re.I):
+        pk_context = (
+            (fields.get("city") or {}).get("value") in CITIES
+            or (fields.get("area_unit") or {}).get("value") in ("marla", "kanal")
+            or re.search(r"pakistan|پاکستان|marlas?\b|kanals?\b", t, re.I))
+        if pk_context:
+            put("price_currency", "PKR", 0.55, orig=price["original"])
+            warnings = [w for w in warnings if "no currency was stated" not in w]
+            warnings.append(
+                "Currency was not stated with the Crore/Lakh price; PKR has "
+                "been filled in as a check — please confirm it.")
     return {"fields": fields, "features": features, "amenities": amenities,
             "nearby": nearby, "extra_specs": extra_specs, "warnings": warnings}
 
@@ -952,6 +1132,24 @@ EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>\"]+", re.I)
 HANDLE_RE = re.compile(r"@[A-Za-z0-9_.]{3,30}\b")
 
+def is_junk_party_name(name) -> bool:
+    """Section headings that must never be saved as an agency/agent:
+    "Similar Properties", "Related Listings", "Recommended Homes", …"""
+    norm = re.sub(r"[^a-z ]+", " ", str(name or "").lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return True
+    if norm in ("properties", "listings", "homes", "houses", "real estate",
+                "agency", "agent", "seller", "contact", "description",
+                "details", "features", "amenities", "location", "price",
+                "similar", "related", "recommended"):
+        return True
+    return bool(re.match(
+        r"(similar|related|recommended|recommendations|other|more|nearby|"
+        r"suggested|popular|featured|latest|best|top)\b.*\b"
+        r"(properties|listings|homes|houses|ads)\b", norm))
+
+
 def normalize_phone(p: str) -> str:
     d = re.sub(r"\D", "", normalize_digits(p))
     if d.startswith("0092"): d = d[2:]
@@ -978,7 +1176,8 @@ def detect_branding(text: str, extra: dict | None = None) -> dict:
             name = m.group(1).strip()
             # "Contact Old Agency Real Estate" is the agency, not "Contact…"
             name = re.sub(r"^(?:Contact|Call|Listed by|The|By)\s+", "", name)
-            if name and name not in out[key]: out[key].append(name)
+            if name and not is_junk_party_name(name) and name not in out[key]:
+                out[key].append(name)
     if extra:
         for k, v in extra.items():
             if not v: continue

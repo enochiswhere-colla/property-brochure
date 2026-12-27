@@ -15,6 +15,10 @@ import {fmtNum} from '../lib/utils';
 // screen after switching — the "styles weren't applying" failure.
 
 export type SlidePage = {image_url?: string; url?: string};
+// Print-time warnings (e.g. a photo still watermarked), from
+// watermark_service.brochure_photo_warnings via the API photo_warnings
+// field; Create passes them here so they show before download/print.
+export type SlideWarning = {code?: string; message: string};
 
 export function slideSrc(page: SlidePage, cacheKey?: string | number): string {
   const raw = page?.image_url || page?.url || '';
@@ -23,10 +27,11 @@ export function slideSrc(page: SlidePage, cacheKey?: string | number): string {
   return raw + (raw.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(String(cacheKey));
 }
 
-export function SlideViewer({pages, cacheKey, label}: {
+export function SlideViewer({pages, cacheKey, label, warnings}: {
   pages: SlidePage[];
   cacheKey?: string | number;
   label?: string;
+  warnings?: SlideWarning[];
 }) {
   const {t, i18n} = useTranslation();
   const rtl = i18n.language === 'ur';
@@ -47,7 +52,14 @@ export function SlideViewer({pages, cacheKey, label}: {
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
-  if (!total) return null;
+  const warningBanner = warnings && warnings.length ? (
+    <div role="alert" data-testid="brochure-photo-warnings"
+      className="rounded-xl bg-amber-50 dark:bg-amber-900/30 ring-1 ring-amber-300 dark:ring-amber-700 p-3 mb-3">
+      {warnings.map((w, i) => (
+        <p key={i} className="text-sm font-semibold text-amber-800 dark:text-amber-200">{w.message}</p>
+      ))}
+    </div>) : null;
+  if (!total) return warningBanner;
   const current = Math.min(index, total - 1);
   const go = (next: number) => setIndex(Math.min(total - 1, Math.max(0, next)));
   const prev = () => go(current - 1);
@@ -92,6 +104,7 @@ export function SlideViewer({pages, cacheKey, label}: {
       className="rounded-2xl bg-slate-100 dark:bg-slate-800 p-3 sm:p-4 fullscreen:bg-slate-900"
       role="region" aria-roledescription="carousel"
       aria-label={label || t('slideViewer')}>
+      {warningBanner}
       <div className="flex flex-col md:flex-row gap-3">
         {/* Thumbnail rail: bottom strip on phone, left column on desktop
             (inline-start, so it mirrors correctly in RTL). */}
@@ -142,6 +155,7 @@ export function SlideViewer({pages, cacheKey, label}: {
               })}
             </p>
             <div className="flex gap-2">
+              {typeof document !== 'undefined' && document.fullscreenEnabled !== false && (
               <button type="button" className="btn2 min-h-[44px] !px-3"
                 onClick={toggleFullscreen}
                 aria-label={isFullscreen ? t('exitFullscreen') : t('fullscreen')}>
@@ -151,7 +165,7 @@ export function SlideViewer({pages, cacheKey, label}: {
                 <span className="hidden sm:inline">
                   {isFullscreen ? t('exitFullscreen') : t('fullscreen')}
                 </span>
-              </button>
+              </button>)}
               <button type="button" className="btn2 min-h-[44px]" onClick={next}
                 disabled={current === total - 1} aria-label={t('nextSlide')}>
                 <span className="hidden sm:inline">{t('nextSlide')}</span><NextIcon size={18} aria-hidden />

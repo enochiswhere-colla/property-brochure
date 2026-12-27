@@ -61,22 +61,56 @@ with httpx.Client(base_url=BASE, timeout=120, trust_env=False) as c:
         job = r.json().get("job_id")
         if job:
             import time
+            status = ""
             for _ in range(90):
                 jr = c.get(f"/api/jobs/{job}", headers=h)
                 status = jr.json().get("status", "") if jr.status_code == 200 else ""
                 if status in ("done", "complete", "completed", "succeeded", "failed", "error"):
                     break
                 time.sleep(2)
-            check("render job done", status not in ("failed", "error"), status)
+            # A job still queued/running after the wait is a FAIL,
+            # not a pass: the PDF below would be stale or missing.
+            check("render job done",
+                  status in ("done", "complete", "completed", "succeeded"),
+                  status or "no status")
         r = c.get(f"/api/brochures/{bid}/download", headers=h)
-        check("PDF download", r.status_code == 200 and r.content[:4] == b"%PDF",
+        check("PDF download", r.status_code == 200 and r.content[:4] == b"%PDF"
+              and len(r.content) > 10_000,
               f"{len(r.content)//1024} KB")
+        for fmt, magic in (("png", b"\x89PNG"), ("jpg", b"\xff\xd8")):
+            r = c.post(f"/api/brochures/{bid}/render", headers=h,
+                       json={"format": fmt})
+            job = r.json().get("job_id") if r.status_code in (200, 201, 202) else None
+            status = ""
+            if job:
+                import time
+                for _ in range(90):
+                    jr = c.get(f"/api/jobs/{job}", headers=h)
+                    status = jr.json().get("status", "") if jr.status_code == 200 else ""
+                    if status in ("done", "complete", "completed", "succeeded", "failed", "error"):
+                        break
+                    time.sleep(2)
+            r = c.get(f"/api/brochures/{bid}/download?format={fmt}", headers=h)
+            # Multi-page PNG/JPG downloads arrive as a ZIP of pages.
+            ok = r.status_code == 200 and (
+                r.content.startswith(magic) or r.content.startswith(b"PK\x03\x04"))
+            check(f"{fmt.upper()} download",
+                  status in ("done", "complete", "completed", "succeeded") and ok,
+                  f"job={status} {len(r.content)//1024} KB")
     r = c.post("/api/backup", headers=h)
     check("backup", r.status_code in (200, 201), r.text[:160])
     r = c.get("/api/export", headers=h)
     check("export", r.status_code == 200, f"{len(r.content)//1024} KB")
     r = c.get("/api/watermark/ai-status", headers=h)
-    check("watermark status", r.status_code == 200, r.text[:120])
+    st = r.json() if r.status_code == 200 else {}
+    # Packaged builds preinstall both models: ready AND bundled,
+    # with the runtime inside the installer. Anything less means
+    # the user would face a download the installer promised away.
+    check("watermark AI preinstalled",
+          bool(st.get("model_ready") and st.get("migan_ready")
+               and st.get("bundled") and st.get("runtime_available")),
+          str({k: st.get(k) for k in ("model_ready", "migan_ready",
+               "bundled", "runtime_available")}))
 
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAILED: {fails}")
 raise SystemExit(1 if fails else 0)

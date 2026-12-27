@@ -4,7 +4,7 @@ describe('utils',()=>{it('contrast black/white is 21',()=>expect(contrast('#0000
  it('formats bytes',()=>expect(fmtBytes(2048)).toContain('KB'));
  it('fifteen templates with layouts, minimal-editorial default',()=>{expect(TEMPLATES).toHaveLength(15);expect(TEMPLATES[0].id).toBe(DEFAULT_TEMPLATE_ID);expect(DEFAULT_TEMPLATE_ID).toBe('minimal-editorial');TEMPLATES.forEach(x=>{expect(x.layouts).toEqual(['a4','digital']);expect(x.description).toMatch(/^Best for/);expect(x.description_ur).toBeTruthy();expect(x.name_ur).toBeTruthy()})});
  it('asArray normalizes',()=>{expect(asArray([1])).toEqual([1]);expect(asArray({items:[2]})).toEqual([2]);expect(asArray(null)).toEqual([])})});
-describe('components',()=>{it('mark has no wordmark text',()=>{render(<Mark/>);expect(screen.getByRole('img')).toBeInTheDocument();expect(document.body.textContent).toBe('')});
+describe('components',()=>{it('mark has no wordmark text and is decorative for screen readers',()=>{render(<Mark/>);expect(screen.getByTestId('logo-mark')).toHaveAttribute('aria-hidden','true');expect(document.body.textContent).toBe('')});
  it('empty state',()=>{render(<Empty title="Nothing" body="Create one"/>);expect(screen.getByText('Nothing')).toBeInTheDocument()});
  it('template thumb renders',()=>{const{container}=render(<TemplateThumb tpl={TEMPLATES[0]}/>);expect(container.firstChild).toBeTruthy()})});
 describe('i18n',()=>{it('ur has every en key, non-empty',()=>{const en=Object.keys(resources.en.translation),ur=resources.ur.translation as any;

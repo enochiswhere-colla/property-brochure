@@ -41,15 +41,33 @@ def main() -> int:
         dest = out / name
         if valid(dest, size, digest):
             print(f"cached OK {name} ({size/1e6:.0f} MB)"); continue
-        print(f"downloading {name} ({size/1e6:.0f} MB) from {url}")
         tmp = dest.with_suffix(".onnx.part")
-        req = urllib.request.Request(url, headers={"User-Agent": "brochure-build/1.0"})
-        with urllib.request.urlopen(req, timeout=300) as r, tmp.open("wb") as f:
-            while chunk := r.read(1024 * 512):
-                f.write(chunk)
-        if not valid(tmp, size, digest):
+        # A dropped connection mid-208 MB must not fail the whole
+        # installer build on the first try; retry, and never leave
+        # a partial .part behind to poison the CI cache.
+        for attempt in range(1, 4):
+            print(f"downloading {name} ({size/1e6:.0f} MB) from {url} "
+                  f"(attempt {attempt}/3)")
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "brochure-build/1.0"})
+                with urllib.request.urlopen(req, timeout=300) as r, \
+                        tmp.open("wb") as f:
+                    while chunk := r.read(1024 * 512):
+                        f.write(chunk)
+            except Exception as exc:
+                tmp.unlink(missing_ok=True)
+                print(f"WARN: {name} download attempt {attempt} "
+                      f"failed: {exc}", file=sys.stderr)
+                continue
+            if valid(tmp, size, digest):
+                break
             tmp.unlink(missing_ok=True)
-            print(f"ERROR: {name} failed size/SHA-256 verification", file=sys.stderr)
+            print(f"WARN: {name} attempt {attempt} failed "
+                  "size/SHA-256 verification", file=sys.stderr)
+        else:
+            print(f"ERROR: {name} could not be fetched and verified",
+                  file=sys.stderr)
             return 1
         tmp.replace(dest)
         print(f"verified {name}")

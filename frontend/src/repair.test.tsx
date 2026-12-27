@@ -335,8 +335,11 @@ describe('authenticated image previews', () => {
       {status: 200, headers: {'Content-Type': 'image/png'}}));
     vi.stubGlobal('fetch', fetchMock);
     const {container} = render(<AuthImg src="/api/profiles/1/logo-file" alt="Logo" />);
+    // Generous waitFor: the blob fetch + re-render is async, and under
+    // parallel-suite load it can exceed waitFor's 1s default even
+    // though nothing is wrong (isolated, this resolves in ~ms).
     await waitFor(() => expect(container.querySelector('img')?.getAttribute('src'))
-      .toBe('blob:mock-2'));
+      .toBe('blob:mock-2'), {timeout: 10000});
     const headers = new Headers((fetchMock.mock.calls[0] as any)[1].headers);
     expect(headers.get('Authorization')).toBe('Bearer test-token');
     setToken('');

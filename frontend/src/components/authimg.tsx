@@ -16,13 +16,17 @@ export function fetchAuthImageUrl(
   fetcher: (path: string) => Promise<any> = (p) => api(p),
 ): Promise<string> {
   if (!needsAuth(url)) return Promise.resolve(url);
-  if (!cache.has(url)) {
+  const key = (localStorage.getItem('app_server_url') || '') + '|' + (localStorage.getItem('app_token') || '') + '|' + url;
+  if (!cache.has(key)) {
     const path = url.startsWith('/api/') ? url.slice(4) : url.slice(apiBase().length);
-    cache.set(url, fetcher(path).then((b: any) =>
+    // Promise.resolve().then(...) so a fetcher that throws synchronously
+    // (or returns a non-promise) rejects the cached promise instead of
+    // throwing inside the effect and crashing the render tree.
+    cache.set(key, Promise.resolve().then(() => fetcher(path)).then((b: any) =>
       b instanceof Blob ? URL.createObjectURL(b)
         : Promise.reject(new Error('not an image'))));
   }
-  return cache.get(url)!.catch((e) => { cache.delete(url); throw e; });
+  return cache.get(key)!.catch((e) => { cache.delete(key); throw e; });
 }
 
 export function useAuthImageUrl(url?: string | null): string {

@@ -11,7 +11,9 @@ Requires: appimagetool on PATH or APPIMAGETOOL env (AppImage only),
 dpkg-deb (deb only). Missing tool = that format skipped with a warning.
 """
 import argparse
+import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -19,7 +21,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SIDECAR = ROOT / "packaging" / "dist-sidecar"
-VERSION = "3.3.0"
+# Single source of truth for the version: the Tauri bundle config.
+VERSION = json.loads(
+    (ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text()
+)["version"]
+_ARCH = {"x86_64": ("amd64", "x86_64"), "amd64": ("amd64", "x86_64"),
+         "aarch64": ("arm64", "aarch64"), "arm64": ("arm64", "aarch64")}
+DEB_ARCH, APPIMAGE_ARCH = _ARCH.get(platform.machine().lower(),
+                                    (platform.machine().lower(),) * 2)
 
 DESKTOP = """[Desktop Entry]
 Type=Application
@@ -53,10 +62,16 @@ def find_icon() -> Path | None:
 
 
 def fix_perms(tree: Path) -> None:
+    # Explicit modes: never ship group/world-writable files (the
+    # deb installs root-owned), never setuid/setgid.
     for p in [tree, *tree.rglob("*")]:
         try:
-            mode = p.stat().st_mode & ~0o6000  # clear setuid/setgid
-            p.chmod(mode | 0o444 | (0o111 if p.is_dir() else 0))
+            if p.is_dir():
+                p.chmod(0o755)
+            elif p.stat().st_mode & 0o111:
+                p.chmod(0o755)
+            else:
+                p.chmod(0o644)
         except Exception:
             pass
 
@@ -101,7 +116,13 @@ def build_deb(out: Path, stage: Path) -> Path | None:
     (control / "control").write_text(
         "Package: property-brochure\n"
         f"Version: {VERSION}\nSection: office\nPriority: optional\n"
-        "Architecture: amd64\nMaintainer: Property Brochure\n"
+        f"Architecture: {DEB_ARCH}\nMaintainer: Property Brochure\n"
+        # Bundled Chromium + frozen Python runtime libraries; without
+        # Depends a clean machine installs a .deb that cannot start.
+        "Depends: libc6, libstdc++6, libnss3, libnspr4, libatk1.0-0, "
+        "libatk-bridge2.0-0, libcups2, libdrm2, libxkbcommon0, "
+        "libxcomposite1, libxdamage1, libxfixes3, libxrandr2, "
+        "libgbm1, libasound2, libpango-1.0-0, libcairo2\n"
         f"Installed-Size: {size_kb}\n"
         "Description: Turn a property listing into a professional PDF brochure\n"
         " Paste a listing link or text, clean watermarked photos, pick one of\n"
@@ -134,7 +155,7 @@ def build_appimage(out: Path, stage: Path) -> Path | None:
         shutil.copy2(icon, appdir / "property-brochure.png")
     fix_perms(appdir)
     img = out / "PropertyBrochure-linux.AppImage"
-    env = dict(os.environ, ARCH="x86_64")
+    env = dict(os.environ, ARCH=APPIMAGE_ARCH)
     subprocess.run([tool, "--no-appstream", str(appdir), str(img)],
                    check=True, env=env)
     img.chmod(img.stat().st_mode | stat.S_IEXEC)

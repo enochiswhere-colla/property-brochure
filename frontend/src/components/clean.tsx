@@ -40,6 +40,13 @@ export type CleanUiState = {
 export const emptyCleanState = (): CleanUiState => ({autoClean: {}, choices: {}, unavailable: false});
 
 const isMissingEndpoint = (e: any) => e?.status === 404 || e?.status === 405;
+// A cleaned copy that damaged the photo (damage gate failed, e.g. Fast
+// cleaning erased real objects) is Needs-review / not usable: it must
+// never be offered or auto-applied as the cleaned choice.
+export const cleanedNotUsable = (img: any) =>
+  img?.damage_gate_pass === false
+  || img?.clean_error_code === 'damaged_not_usable'
+  || img?.wm_evidence?.clean_gate?.damaged === true;
 const pctOf = (v: any) => {
   const n = Number(v);
   return isNaN(n) ? null : Math.min(100, Math.max(0, n <= 1 ? n * 100 : n));
@@ -99,9 +106,16 @@ export function AiCleanCard() {
     } catch (e) { errToast(e); }
   };
   if (q.isLoading) return null;
+  // No such endpoint / no cleaning engine on this server: hide the card
+  // instead of showing a dead feature. A plain load error keeps Retry.
+  if (q.isError && ((q.error as any)?.status === 404 || (q.error as any)?.status === 405)) return null;
+  if (d.engine_available === false) return null;
   // Models ship inside the installer: when ready there is no
-  // setup/download card at all -- cleaning just works.
+  // setup/download card at all -- cleaning just works. A bundled copy
+  // never prompts a download (download_needed=false from the server);
+  // bundled-but-broken is a reinstall, shown below without a button.
   if (d.model_ready && !busy) return null;
+  const downloadNeeded = d.download_needed === true && !d.bundled;
   return (
     <section className="card" aria-label={t('aiCleanTitle')}>
       <h3 className="font-bold mb-1">{t('aiCleanTitle')}</h3>
@@ -111,9 +125,7 @@ export function AiCleanCard() {
       {q.isError
         ? <p className="text-sm mt-3" role="alert">{t('loadError')}{' '}
             <button className="btn2 !px-3" onClick={() => q.refetch()}>{t('retry')}</button></p>
-        : d.engine_available === false
-          ? <p className="text-sm text-amber-700 dark:text-amber-300 mt-3" role="alert">{t('aiEngineMissing')}</p>
-          : <>
+        : <>
               <p className="text-sm font-semibold mt-3" role="status">
                 {d.model_ready ? t('aiCleanReady') : t('aiCleanNotReady')}
               </p>
@@ -134,8 +146,12 @@ export function AiCleanCard() {
                 </div>)}
               {d.setup_status === 'failed' && d.setup_error && (
                 <p className="text-sm text-amber-700 dark:text-amber-300 mt-2" role="alert">{d.setup_error}</p>)}
-              {!d.model_ready && (
-                <button className="btn mt-3 min-h-[44px]" disabled={!online || busy}
+              {d.bundled && !d.model_ready && (
+                <p className="text-sm text-amber-700 dark:text-amber-300 mt-2" role="alert">
+                  {d.first_cleaning_message || t('aiRuntimeMissing')}
+                </p>)}
+              {downloadNeeded && (
+                <button className="btn mt-3 min-h-[44px]" disabled={!online || busy || !d.runtime_available}
                   title={!online ? t('onlineOnly') : ''} onClick={download}>
                   <Download size={16} />{t('aiDownload')}
                 </button>)}
@@ -182,6 +198,7 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
   const [progress, setProgress] = useState<number | null>(pctOf(img.clean_progress));
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [pollFailed, setPollFailed] = useState(false);
   const pollRef = useRef<number | null>(null);
   const status = cleanStatusOf(img);
   const pct = cleanConfidencePct(img);
@@ -225,7 +242,8 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
             autoStartedRef.current = true;
             startClean();
           }
-          if (st === 'flagged' && merged.cleaned_url && choicesRef.current[String(img.id)] === 'cleaned') {
+          if (st === 'flagged' && merged.cleaned_url && !cleanedNotUsable(merged)
+              && choicesRef.current[String(img.id)] === 'cleaned') {
             // The user already chose the cleaned photo; apply it now that
             // the cleaned copy exists.
             useCleaned();
@@ -233,8 +251,9 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
         }
       } catch (e: any) {
         // A poll failure (image deleted, brief network drop) is not proof
-        // the server lacks cleaning: just stop polling this photo.
-        stopPoll(); setBusy(false);
+        // the server lacks cleaning: stop polling and offer a re-check
+        // instead of leaving the photo pending forever.
+        stopPoll(); setBusy(false); setPollFailed(true);
       }
     }, 1500);
   };
@@ -279,6 +298,7 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
   // (useCleaned is referenced by poll above; function declaration order is
   // safe because poll only runs after render.)
   const useCleaned = async () => {
+    if (cleanedNotUsable(img)) return; // damaged clean: not usable
     onState({...state, choices: {...state.choices, [String(img.id)]: 'cleaned'}});
     try {
       const d = await api(`/images/${img.id}/use-cleaned`, {method: 'POST', body: '{}'});
@@ -328,8 +348,7 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
   const errorCode = String(img.clean_error_code || '');
   const checkedNone = status === 'none'
     && (errorCode === 'none_found' || img.clean_checked);
-  const statusLine = state.unavailable ? t('cleanUnavailable')
-    : status === 'pending' ? t('cleanWorking')
+  const statusLine = status === 'pending' ? t('cleanWorking')
     : status === 'cleaned' ? (pct != null && pct >= 80 ? t('cleanDoneSure') : t('cleanDone'))
     : status === 'flagged' ? t('cleanFlagged')
     : status === 'kept_original' ? t('cleanKept')
@@ -355,6 +374,10 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
 
   return (
     <div className="mt-3 rounded-xl ring-1 ring-slate-200 dark:ring-slate-700 p-3" data-clean-status={status}>
+      {/* Cleaning unavailable on this server: hide the cleaning header,
+          status and toggles (dead feature). The rights gate and the
+          Needs-review / Use cleaned choice below stay untouched. */}
+      {!state.unavailable && (
       <div className="flex flex-wrap items-center gap-2">
         <Eraser size={16} className="text-brand-600" aria-hidden />
         <span className="font-bold text-sm">{t('cleanTitle')}</span>
@@ -363,7 +386,7 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
           {status === 'pending' && <Loader2 size={12} className="animate-spin" aria-hidden />}
           {statusLine}{pct != null && (status === 'cleaned' || status === 'flagged') ? ` · ${t('surePercent', {percent: fmtNum(pct, lang)})}` : ''}
         </span>
-      </div>
+      </div>)}
 
       {status === 'pending' && (
         <div className="h-2.5 rounded bg-slate-200 dark:bg-slate-700 mt-2" role="progressbar"
@@ -385,12 +408,19 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-2">{t('rightsNeeded')}</p>
       )}
 
+      {!state.unavailable && (
       <label className="flex items-center gap-3 mt-2 min-h-[44px] cursor-pointer font-semibold text-sm">
         <input type="checkbox" className="h-5 w-5 shrink-0" checked={perImage} disabled={!autoCleanAll}
           onChange={(e) => toggle(e.target.checked)} />
         {t('autoCleanPhoto')}
-      </label>
+      </label>)}
 
+      {!state.unavailable && status === 'pending' && pollFailed && (
+        <button type="button" className="btn2 !px-3 mt-2" disabled={busy}
+          onClick={() => { setPollFailed(false); setBusy(true); poll(); }}>
+          <RotateCcw size={15} />{t('cleanCheckAgain')}
+        </button>
+      )}
       {!state.unavailable && effective && (status === 'none' || status === 'failed') && (
         <button type="button" className="btn2 !px-3" disabled={busy} onClick={startClean}>
           <Eraser size={15} />{status === 'failed' ? t('cleanAgain') : t('autoCleanPhoto')}
@@ -409,12 +439,19 @@ export function ImageCleanPanel({img, lang, autoCleanAll, state, onState, onImag
           <p className="font-bold text-sm flex items-center gap-1.5">
             <AlertTriangle size={15} aria-hidden />{t('cleanFlagged')}
           </p>
-          <p className="text-sm mt-1">{t('cleanFlaggedHelp')}</p>
+          <p className="text-sm mt-1">{cleanedNotUsable(img)
+            ? 'Needs review — this cleaned copy damaged the photo (parts were erased), so it is not usable. Keep the original or clean again.'
+            : t('cleanFlaggedHelp')}</p>
           <div className="flex flex-wrap gap-2 mt-2">
+            {!cleanedNotUsable(img) && (
             <button type="button" className={choice === 'cleaned' ? 'btn !px-3' : 'btn2 !px-3'}
               aria-pressed={choice === 'cleaned'} disabled={busy} onClick={useCleaned}>
               <Check size={15} />{t('useCleaned')}
-            </button>
+            </button>)}
+            {cleanedNotUsable(img) && (
+            <button type="button" className="btn2 !px-3" disabled={busy} onClick={startClean}>
+              <RotateCcw size={15} />{t('cleanAgain')}
+            </button>)}
             <button type="button" className={choice === 'original' ? 'btn !px-3' : 'btn2 !px-3'}
               aria-pressed={choice === 'original'} disabled={busy} onClick={keepOriginal}>
               {t('useOriginal')}

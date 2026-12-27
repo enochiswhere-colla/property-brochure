@@ -37,7 +37,7 @@ export function LogoMark({size=40,animated=false}:{size?:number;animated?:boolea
   const uid=useId().replace(/[^a-zA-Z0-9]/g,'');
   const anim=animated&&!reduce;
   return(
-    <svg width={size} height={size} viewBox="0 0 96 96" role="img" aria-label="Brochures" data-testid="logo-mark">
+    <svg width={size} height={size} viewBox="0 0 96 96" aria-hidden="true" focusable="false" data-testid="logo-mark">
       <defs>
         <linearGradient id={`navy-${uid}`} x1="0" y1="0" x2="1" y2="1">
           <stop offset="0" stopColor="#4a3319"/><stop offset=".55" stopColor="#2a1c0e"/><stop offset="1" stopColor="#17100a"/>

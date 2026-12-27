@@ -55,6 +55,20 @@ def assemble_resource_dir(dest: Path) -> None:
     else:
         (dest / "browsers").mkdir(parents=True)
         print("WARNING: no staged Chromium; PDF/link rendering not exercised")
+    # Preinstalled watermark AI models, staged exactly as the
+    # installer bundles them (Tauri resource "models"). Without
+    # this the smoke run never exercises the bundled-model path.
+    for cand in (REPO / "desktop" / "src-tauri" / "resources" / "models",
+                 REPO / "packaging" / "models"):
+        if cand.is_dir() and (cand / "lama_fp32.onnx").exists() \
+                and (cand / "migan_pipeline_v2.onnx").exists():
+            shutil.copytree(cand, dest / "models",
+                            copy_function=link_or_copy)
+            print(f"Bundled AI models staged from {cand}")
+            break
+    else:
+        print("WARNING: no staged AI models; bundled-model path "
+              "not exercised (run packaging/fetch_models.py)")
 
 
 def get(url: str) -> int:

@@ -39,9 +39,36 @@ try:
     import onnxruntime  # noqa: F401
     COLLECT_ALL.append("onnxruntime")
     HIDDEN.append("onnxruntime")
+    ONNXRUNTIME_AVAILABLE = True
 except ImportError:
+    ONNXRUNTIME_AVAILABLE = False
     print("WARN: onnxruntime not installed; AI clean will be unavailable "
           "in this build (install backend/requirements-optional.txt)")
+
+
+def _verified_models(models_src: Path) -> list[Path] | None:
+    """Model files in models_src, only if every one matches the
+    size + SHA-256 fetch_models.py pins. A stale/corrupt file that
+    merely exists must never ship as the 'preinstalled' model."""
+    import hashlib
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "fetch_models", Path(__file__).parent / "fetch_models.py")
+    fetch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fetch)
+    files = []
+    for name, _url, size, digest in fetch.MODELS:
+        f = models_src / name
+        if not f.exists() or f.stat().st_size != size:
+            return None
+        h = hashlib.sha256()
+        with f.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() != digest:
+            return None
+        files.append(f)
+    return files
 
 
 def run(cmd, **kw):
@@ -60,6 +87,15 @@ def main() -> int:
     ap.add_argument("--skip-browsers", action="store_true",
                     help="do not copy Playwright Chromium into resources")
     args = ap.parse_args()
+    if args.require_models and not ONNXRUNTIME_AVAILABLE:
+        # Models without the runtime are dead weight: the installer
+        # would claim preinstalled AI that can never run.
+        raise SystemExit("ERROR: --require-models needs onnxruntime "
+                         "installed (backend/requirements-optional.txt) "
+                         "so it ships inside the installer")
+    if not (ROOT / "frontend" / "dist" / "index.html").exists():
+        raise SystemExit("ERROR: frontend/dist/index.html missing; "
+                         "run `npm ci && npm run build` in frontend/ first")
     out = Path(args.out).resolve()
     work = ROOT / "packaging" / ".pyinstaller-work"
     if out.exists():
@@ -95,7 +131,9 @@ def main() -> int:
     (resources / "frontend").mkdir(parents=True)
     shutil.copytree(ROOT / "frontend" / "dist", resources / "frontend" / "dist")
     shutil.copytree(ROOT / "templates", resources / "templates",
-                    ignore=shutil.ignore_patterns("__pycache__", "*.py"))
+                    ignore=shutil.ignore_patterns(
+                        "__pycache__", "*.py", "sample-photo.jpg",
+                        "README.md"))
     if not args.skip_browsers:
         src = Path(args.browsers_dir) if args.browsers_dir else None
         if src and src.exists():
@@ -115,19 +153,20 @@ def main() -> int:
     # Preinstalled watermark AI models (fetched+verified at build time
     # by packaging/fetch_models.py) ship inside the installer.
     models_src = Path(args.models_dir)
-    model_files = [models_src / "lama_fp32.onnx",
-                   models_src / "migan_pipeline_v2.onnx"]
-    if all(f.exists() for f in model_files):
+    model_files = _verified_models(models_src)
+    if model_files:
         dest = resources / "models"; dest.mkdir(parents=True, exist_ok=True)
         for f in model_files:
             shutil.copy2(f, dest / f.name)
         print("Bundled AI models:", [f.name for f in model_files],
               f"({sum(f.stat().st_size for f in model_files)/1e6:.0f} MB)")
     elif args.require_models:
-        raise SystemExit("ERROR: AI models missing in "
-                         f"{models_src}; run packaging/fetch_models.py first")
+        raise SystemExit("ERROR: AI models missing or failed size/SHA-256 "
+                         f"verification in {models_src}; "
+                         "run packaging/fetch_models.py first")
     else:
-        print("WARN: AI models not bundled (run packaging/fetch_models.py); "
+        print("WARN: AI models not bundled (missing or unverified; "
+              "run packaging/fetch_models.py); "
               "watermark AI will need repair download")
     exe = out / ("brochure-server.exe" if sys.platform == "win32" else "brochure-server")
     print(f"Sidecar ready: {exe} ({exe.stat().st_size/1e6:.1f} MB launcher)")

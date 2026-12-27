@@ -1,6 +1,7 @@
 @tailwind base;@tailwind components;@tailwind utilities;
 :root{--focus:#9a6b2f}html,body,#root{min-height:100%}body{margin:0;font-family:Inter,system-ui,sans-serif;background:#faf6ef;color:#201812;overflow-x:hidden}
-.dark body{background:#14100c;color:#f5ecdd}[dir=rtl] body{font-family:"Noto Nastaliq Urdu",serif;line-height:2}
+.dark body{background:#14100c;color:#f5ecdd}[dir=rtl] body{font-family:"Noto Nastaliq Urdu","Noto Naskh Arabic",serif;line-height:1.9}
+[dir=rtl] .btn,[dir=rtl] .btn2,[dir=rtl] .badge{line-height:1.7;padding-top:.35rem;padding-bottom:.35rem}
 *{box-sizing:border-box}button,a,input,select,textarea{min-height:44px}button{cursor:pointer}
 :focus-visible{outline:3px solid var(--focus);outline-offset:2px;border-radius:8px}
 .btn{@apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 font-semibold text-white disabled:opacity-50 disabled:cursor-not-allowed min-h-[44px];background:linear-gradient(135deg,#8a5a24,#654017);box-shadow:0 6px 18px rgba(101,64,23,.28)}.btn:hover:not(:disabled){filter:brightness(1.12)}
@@ -14,3 +15,5 @@
 
 label:has(>input.sr-only:focus-visible){outline:3px solid var(--focus);outline-offset:2px}
 .btn2{min-width:44px}
+@media (pointer:coarse){input,select,textarea{font-size:16px}}
+input,select,textarea{font-size:16px}

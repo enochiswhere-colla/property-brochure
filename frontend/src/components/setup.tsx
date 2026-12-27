@@ -1,8 +1,8 @@
 import {useEffect, useRef, useState} from 'react';
 import {Link} from 'react-router-dom';
 import {useTranslation} from 'react-i18next';
-import {ClipboardPaste, Eraser, Play, CheckCircle2, AlertTriangle, Database} from 'lucide-react';
-import {api, errToast} from '../lib/api';
+import {ClipboardPaste, Eraser, Play, CheckCircle2, AlertTriangle} from 'lucide-react';
+import {api} from '../lib/api';
 import {useStore} from '../lib/store';
 import {fieldVal, fmtNum} from '../lib/utils';
 import {
@@ -11,6 +11,8 @@ import {
 } from '../lib/setup';
 import {TemplateThumb} from './ui';
 import {AuthImg} from './authimg';
+import {blockedSiteForLink, readRichClipboard} from '../lib/repair';
+import {BlockedLinkNotice, LinkRefusedNote} from './smartadd';
 
 // --- Authenticated template thumbnail ------------------------------------
 // GET /templates/{id}/thumb needs the login token, so a plain <img src>
@@ -58,7 +60,18 @@ export function TemplatePicker({
   const ur = i18n.language === 'ur';
   return (
     <div className={`grid gap-3 ${compact ? 'grid-cols-2' : 'sm:grid-cols-2 xl:grid-cols-3'}`}
-      role="radiogroup" aria-label={t('templates')}>
+      role="radiogroup" aria-label={t('templates')}
+      onKeyDown={(e) => {
+        if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp'].includes(e.key)) return;
+        const radios = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]'));
+        const i = radios.indexOf(document.activeElement as HTMLElement);
+        if (i < 0) return;
+        e.preventDefault();
+        const rtl = document.documentElement.dir === 'rtl';
+        const forward = e.key === 'ArrowDown' || (e.key === (rtl ? 'ArrowLeft' : 'ArrowRight'));
+        const next = radios[(i + (forward ? 1 : -1) + radios.length) % radios.length];
+        next.focus(); next.click();
+      }}>
       {templates.map((tpl) => {
         const selected = value === tpl.id;
         const isDefault = defaultId === tpl.id;
@@ -68,6 +81,7 @@ export function TemplatePicker({
           <div key={tpl.id} data-template-id={tpl.id}
             className={`card !p-3 text-start ${selected ? 'ring-[3px] ring-brand-600' : ''}`}>
             <button type="button" role="radio" aria-checked={selected}
+              tabIndex={selected || (!value && tpl === templates[0]) ? 0 : -1}
               aria-label={name} className="block w-full text-start min-h-[44px]"
               onClick={() => onChange(tpl.id)}>
               <span className="relative block">
@@ -178,8 +192,12 @@ export function PropertyLinkBox({
   const [note, setNote] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
   const check = value.trim() ? validatePropertyLink(value) : null;
+  // Instant notice, before any submit/server wait: these sites block
+  // direct reading by policy, so Start must never send the link.
+  const blockedSite = value.trim() ? blockedSiteForLink(value) : null;
 
   const start = () => {
+    if (blockedSite) return;
     const result = validatePropertyLink(value);
     if (!result.ok) {
       setError(t(result.error === 'empty' ? 'linkEmpty'
@@ -195,16 +213,21 @@ export function PropertyLinkBox({
   const pasteFromClipboard = async () => {
     setError(''); setNote('');
     try {
-      if (!navigator.clipboard?.readText) throw new Error('unavailable');
-      const text = await navigator.clipboard.readText();
-      if (!text.trim()) { setNote(t('clipboardEmpty')); return; }
-      setValue(text.trim());
-      const result = validatePropertyLink(text);
-      if (!result.ok) setError(t(result.error === 'notHttp' ? 'linkNotHttp' : 'linkInvalid'));
-    } catch {
+      // Rich clipboard first: a copied listing link often arrives as
+      // HTML with the real address in an href.
+      const rich = await readRichClipboard();
+      const fromHtml = rich.html?.match(/href=["'](https?:\/\/[^"']+)["']/i)?.[1] || '';
+      const text = (rich.text || fromHtml).trim();
+      if (!text) { setNote(t('clipboardEmpty')); return; }
+      setValue(text);
+      if (!blockedSiteForLink(text)) {
+        const result = validatePropertyLink(text);
+        if (!result.ok) setError(t(result.error === 'notHttp' ? 'linkNotHttp' : 'linkInvalid'));
+      }
+    } catch (err: any) {
       // Permission denied / insecure context / older browser: the user can
       // still paste into the box themselves.
-      setNote(t('clipboardDenied'));
+      setNote(t(err?.message === 'clipboardEmpty' ? 'clipboardEmpty' : 'clipboardDenied'));
       inputRef.current?.focus();
     }
   };
@@ -213,6 +236,7 @@ export function PropertyLinkBox({
     <div>
       <label className="label !text-base" htmlFor="property-link">{t('pasteLinkTitle')}</label>
       <p className="text-sm text-slate-500 dark:text-slate-400 mb-2.5">{t('pasteLinkHelp')}</p>
+      <LinkRefusedNote />
       <input
         id="property-link" ref={inputRef} type="url" inputMode="url" autoComplete="off"
         dir="ltr" className="input !py-3.5 !text-base" placeholder={t('linkPlaceholder')}
@@ -227,20 +251,24 @@ export function PropertyLinkBox({
               <AlertTriangle size={16} className="shrink-0 mt-0.5" />{error}</p>
           : note
             ? <p className="text-sm text-amber-700 dark:text-amber-300 mt-2" role="status">{note}</p>
-            : check?.ok
+            : check?.ok && !blockedSite
               ? <p className="flex gap-1.5 items-center text-sm text-emerald-700 dark:text-emerald-300 mt-2">
                   <CheckCircle2 size={16} />{t('linkReady')}</p>
               : null}
       </div>
+      {blockedSite && (
+        <BlockedLinkNotice site={blockedSite.label} onAlternative={onAlternative} />
+      )}
       <div className="flex flex-wrap gap-2 mt-3">
         <button type="button" className="btn2" disabled={disabled || busy} onClick={pasteFromClipboard}>
           <ClipboardPaste size={17} />{t('pasteBtn')}
         </button>
-        <button type="button" className="btn2" disabled={!value || busy}
+        <button type="button" className="btn2" disabled={!value || busy || disabled}
           onClick={() => { setValue(''); setError(''); setNote(''); inputRef.current?.focus(); }}>
           <Eraser size={17} />{t('clearBtn')}
         </button>
-        <button type="button" className="btn flex-1 sm:flex-none sm:px-8" disabled={disabled || busy}
+        <button type="button" className="btn flex-1 sm:flex-none sm:px-8"
+          disabled={disabled || busy || !!blockedSite}
           onClick={start}>
           <Play size={17} />{busy ? t('loading') : t('startBtn')}
         </button>
@@ -318,48 +346,13 @@ export function ProfileCompleteness({profile}: {profile: any}) {
           {(missing.includes('logo') || missing.includes('phone')) && t('addLogoPhoneHint')}
         </p>
       ) : (
-        <p className="text-sm text-emerald-700 dark:text-emerald-300 mt-2">{t('saved')}</p>
+        <p className="text-sm text-emerald-700 dark:text-emerald-300 mt-2">{t('profileComplete')}</p>
       )}
-      <Link to="/profile" className="text-brand-600 dark:text-brand-100 font-bold inline-block mt-1 min-h-[44px] leading-[44px]">
-        {t('completeProfile')}
-      </Link>
-    </div>
-  );
-}
-
-// --- Optional, clearly labelled demo data ---------------------------------
-// The only way sample data enters an account: the user presses this button
-// and the server adds it via POST /api/demo/load. Nothing is pre-filled.
-
-export function DemoDataButton({onLoad, onLoaded}: {
-  onLoad?: () => Promise<any>;
-  onLoaded?: () => void;
-}) {
-  const {t} = useTranslation();
-  const toast = useStore((s) => s.toast);
-  const [busy, setBusy] = useState(false);
-  const load = async () => {
-    if (!confirm(t('demoConfirm'))) return;
-    setBusy(true);
-    try {
-      await (onLoad ? onLoad() : api('/demo/load', {method: 'POST'}));
-      toast(t('demoLoaded'), 'ok');
-      onLoaded?.();
-    } catch (e: any) {
-      if (e?.status === 404 || e?.status === 405 || e?.status === 501) {
-        toast(t('loadDemo'), 'err', t('demoUnavailable'));
-      } else errToast(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="card">
-      <h2 className="font-bold flex items-center gap-2"><Database size={18} className="text-brand-600" />{t('loadDemo')}</h2>
-      <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 mb-3">{t('demoHelp')}</p>
-      <button type="button" className="btn2" disabled={busy} onClick={load}>
-        {busy ? t('loading') : t('loadDemo')}
-      </button>
+      {missing.length > 0 && (
+        <Link to="/profile" className="text-brand-600 dark:text-brand-100 font-bold inline-block mt-1 min-h-[44px] leading-[44px]">
+          {t('completeProfile')}
+        </Link>
+      )}
     </div>
   );
 }

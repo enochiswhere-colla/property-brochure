@@ -4,7 +4,7 @@ type S={user:any;org:any;theme:string;lang:string;online:boolean;toasts:Toast[];
 export const useStore=create<S>((set,get)=>({
  user:null,org:null,theme:localStorage.getItem('app_theme')||'light',lang:localStorage.getItem('app_lang')||'en',online:navigator.onLine,toasts:[],installEvent:null,
  set:p=>set(p),
- toast:(msg,kind='info',fix,action)=>{const id=Date.now()+Math.random();set({toasts:[...get().toasts,{id,msg,kind,fix,action}]});setTimeout(()=>get().dismiss(id),action?10000:6000)},
+ toast:(msg,kind='info',fix,action)=>{const id=Date.now()+Math.random();set({toasts:[...get().toasts,{id,msg,kind,fix,action}]});setTimeout(()=>get().dismiss(id),action?15000:kind==='err'?12000:7000)},
  dismiss:id=>set({toasts:get().toasts.filter(t=>t.id!==id)})}));
 // IndexedDB-lite draft cache with localStorage fallback (offline view/edit)
 export const draftDb={

@@ -23,7 +23,7 @@ describe('logo mark (no name, no wordmark)',()=>{
   });
   it('Mark alias still works for existing screens',()=>{
     render(<Mark size={40}/>);
-    expect(screen.getByRole('img')).toBeInTheDocument();
+    expect(screen.getByTestId('logo-mark')).toHaveAttribute('aria-hidden','true');
     expect(document.body.textContent).toBe('');
   });
   it('favicon.svg is the same mark with no text element',()=>{

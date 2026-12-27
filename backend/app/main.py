@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from . import config, models, security, extraction, brochure as brochure_mod, ai as ai_mod
 from . import watermark_service as wm
 from .db import get_db, init_db, SessionLocal
-from .images import process_image, transform_image, phash_distance
+from .images import process_image, transform_image, phash, phash_distance
 from .parser import (parse_text, clean_description, generate_description, detect_branding,
                      completeness as calc_completeness, split_features, missing_fields)
 from .utils import field as make_field, format_pkr
@@ -123,11 +123,17 @@ def _validate_field_value(k, v):
     Empty values pass: clearing a field in Check details stays allowed."""
     if v in (None, ""):
         return v
+    if isinstance(v, bool) or isinstance(v, (list, dict)):
+        err(400, f"'{k}' must be a single value.", "validation",
+            f"Enter {k.replace('_', ' ')} as one value and try again.")
     if k == "title":
         title = str(v).strip()
         if len(title) < 3:
             err(400, "Title must be at least 3 letters.", "validation",
                 "Write a title of at least 3 letters.")
+        if len(title) > 500:
+            err(400, "Title is too long.", "validation",
+                "Shorten the title to 500 letters or less.")
         return title
     if k in _COUNT_FIELDS:
         if not float(v).is_integer() or not 0 <= v <= 1000:
@@ -148,7 +154,43 @@ def _validate_field_value(k, v):
         elif not lo <= v <= hi:
             err(400, f"'{k}' must be between {lo} and {hi}.", "validation",
                 f"Check the {k.replace('_', ' ')} and try again.")
-    return v
+        return v
+    # Text fields: one bounded string. Unbounded values (a 500 KB
+    # "description" via manual entry) bloat the DB, every property
+    # response and the rendered brochure.
+    text = v if isinstance(v, str) else str(v)
+    cap = 20000 if k.startswith("description") else 2000
+    if len(text) > cap:
+        err(400, f"'{k}' is too long.", "validation",
+            f"Shorten {k.replace('_', ' ')} to {cap} letters or less.")
+    return text
+
+
+def _validate_list_items(items, label="features"):
+    """Features/amenities/nearby/extra-specs from the client: bounded
+    list of bounded strings (or {value}/{label,value} dicts)."""
+    out = []
+    for item in items or []:
+        if isinstance(item, dict):
+            if "label" in item or "value" in item and label == "extra_specs":
+                lab, val = item.get("label"), item.get("value")
+                if not isinstance(lab, str) or not isinstance(val, (str, int, float)) \
+                        or len(lab) > 200 or len(str(val)) > 500:
+                    err(400, f"Each {label} entry needs a short label and value.",
+                        "validation", "Check the entries and try again.")
+                out.append({"label": lab, "value": str(val)})
+                continue
+            val = item.get("value")
+            if not isinstance(val, str) or len(val) > 200:
+                err(400, f"Each {label} entry must be short text.",
+                    "validation", "Check the entries and try again.")
+            out.append(item)
+        elif isinstance(item, str) and len(item) <= 200:
+            out.append(item)
+        else:
+            err(400, f"Each {label} entry must be short text.",
+                "validation", "Check the entries and try again.")
+    return out
 
 KNOWN_FIELDS = {
     "title", "category", "purpose", "price_amount", "price_currency", "price_period",
@@ -162,6 +204,14 @@ KNOWN_FIELDS = {
 NUMERIC_FIELDS = {"price_amount", "area_value", "covered_area", "bedrooms", "bathrooms", "kitchens",
                   "floors", "lounges", "drawing_rooms", "servant_rooms", "parking",
                   "construction_year", "latitude", "longitude"}
+
+def _parse_dt(v):
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        return datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 def _aware(dt):
     if dt is None: return None
@@ -177,7 +227,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> models.User
         err(401, "You are not signed in.", "unauthorized", "Sign in again.")
     data = security.decode_token(auth[7:], "access")
     if not data: err(401, "Your session has expired.", "unauthorized", "Sign in again.")
-    user = db.get(models.User, data["sub"])
+    user = db.get(models.User, data.get("sub") or "")
     if not user: err(401, "Account not found.", "unauthorized", "Sign in again.")
     return user
 
@@ -338,9 +388,48 @@ def property_json(db, p, imgs=None):
             "extraction": meta,
             "previous_branding": p.previous_branding or {},
             "extracted_at": p.extracted_at.isoformat() if p.extracted_at else None,
+            "photo_warnings": wm.brochure_photo_warnings(imgs),
             "images": [image_json(i) for i in imgs]}
-def brochure_json(b):
+def _blocking_conflicts(prop):
+    """Unresolved conflicts that must stop brochure/PDF creation:
+    two strong sources for the same property disagree (parser marks
+    these blocking=True). Descriptive conflicts (blocking=False)
+    are surfaced for review but do not stop creation."""
+    return [c for c in (getattr(prop, "conflicts", None) or [])
+            if isinstance(c, dict) and c.get("blocking")]
+
+
+def _require_no_blocking_conflicts(prop):
+    blocking = _blocking_conflicts(prop)
+    if blocking:
+        fields = ", ".join(sorted({str(c.get("field") or "value")
+                                    for c in blocking}))
+        err(409,
+            f"Some details still conflict ({fields}) — open Check "
+            "details and pick the correct value before making the "
+            "brochure or PDF.",
+            "unresolved_conflicts",
+            "Open Check details, pick the correct value for each "
+            "highlighted field, then try again.")
+
+
+def _require_brochure_no_blocking_conflicts(db, brochure, user):
+    prop = org_get(db, models.Property, brochure.property_id, user,
+                   "Property")
+    _require_no_blocking_conflicts(prop)
+    return prop
+
+
+def _photo_warnings(db, property_id):
+    """Print-time photo warnings for a property's included photos."""
+    imgs = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == property_id)).all()
+    return wm.brochure_photo_warnings(imgs)
+
+def brochure_json(b, db=None):
     return {"id": b.id, "property_id": b.property_id, "profile_id": b.profile_id,
+            "photo_warnings": (_photo_warnings(db, b.property_id)
+                               if db is not None else []),
             "template_id": b.template_id, "layout": b.layout, "language": b.language,
             "status": b.status, "title": b.title, "settings": b.settings or {},
             "rendered": list((b.rendered or {}).keys()),
@@ -397,14 +486,18 @@ def wm_settings(db, org_id):
 class RegisterIn(BaseModel):
     org_name: str = Field(min_length=1, max_length=200); name: str = Field(min_length=1, max_length=200)
     email: EmailStr; password: str = Field(min_length=8, max_length=200)
-class LoginIn(BaseModel): email: EmailStr; password: str
+class LoginIn(BaseModel): email: EmailStr; password: str = Field(max_length=200)
 class ResetRequestIn(BaseModel): email: EmailStr
-class ResetConfirmIn(BaseModel): token: str; new_password: str = Field(min_length=8)
-class DeleteAccountIn(BaseModel): password: str
+class ResetConfirmIn(BaseModel): token: str = Field(max_length=200); new_password: str = Field(min_length=8, max_length=200)
+class DeleteAccountIn(BaseModel): password: str = Field(max_length=200)
 class ProfileIn(BaseModel):
-    name: str = ""; tagline: str = ""; phones: list[str] = []; whatsapp: str = ""; email: str = ""
-    address: str = ""; website: str = ""; social: dict = {}; colors: dict = {}; font: str = ""
-    footer: str = ""; language: str = "en"; default_template: str = brochure_mod.DEFAULT_TEMPLATE_ID
+    name: str = Field("", max_length=200); tagline: str = Field("", max_length=300)
+    phones: list[str] = Field([], max_length=20); whatsapp: str = Field("", max_length=50)
+    email: str = Field("", max_length=320); address: str = Field("", max_length=2000)
+    website: str = Field("", max_length=500); social: dict = Field({}, max_length=50)
+    colors: dict = Field({}, max_length=50); font: str = Field("", max_length=100)
+    footer: str = Field("", max_length=2000); language: str = "en"
+    default_template: str = brochure_mod.DEFAULT_TEMPLATE_ID
 from pydantic import field_validator as _fv
 class _ProfileValidators:
     pass
@@ -423,29 +516,60 @@ def _validate_profile(body):
             err(400, f"Colour '{k}' must be a hex colour like #0b63ce.", "validation", "Pick the colour again with the colour picker.")
     if body.font and body.font not in ("", "serif", "sans") + brochure_mod.FONT_FAMILIES:
         err(400, "That font is not available.", "validation", "Choose one of the listed fonts.")
+    if body.website and _re.match(r"[a-z][a-z0-9+.-]*:", body.website.strip(), _re.I) \
+            and not _re.match(r"https?://[^\s]+$", body.website.strip(), _re.I):
+        # Bare domains (www.example.com) stay allowed; script/data
+        # schemes must never reach the brochure QR code.
+        err(400, "Website must start with http:// or https://.", "validation",
+            "Enter the full website address, or leave it blank.")
+    for ph in body.phones or []:
+        if len(str(ph)) > 50:
+            err(400, "A phone number is too long.", "validation", "Check the phone numbers.")
+    for group in (body.social or {}, body.colors or {}):
+        for k, v in group.items():
+            if len(str(k)) > 100 or len(str(v)) > 500:
+                err(400, "A profile entry is too long.", "validation",
+                    "Shorten the social/colour entries and try again.")
 
-class ExtractUrlIn(BaseModel): url: str
-class PasteIn(BaseModel): content: str; kind: str = "text"; source_url: str | None = None
+class ExtractUrlIn(BaseModel): url: str = Field(max_length=2048)
+class PasteIn(BaseModel):
+    content: str = Field(max_length=2_000_000); kind: str = "text"
+    source_url: str | None = Field(None, max_length=2048)
 class ScreenshotsIn(BaseModel):
     # One OCR text per screenshot, in the order the user added them.
     # Reading happens on the user's device; only the words are sent.
-    ocr_texts: list[str] = []; source_url: str | None = None
+    # No max_length here: the handler returns a plain-words 413 for
+    # >12 screenshots (a Field cap would 422 before it runs).
+    ocr_texts: list[str] = Field([])
+    source_url: str | None = Field(None, max_length=2048)
 class ManualIn(BaseModel):
-    fields: dict = {}; features: list = []; amenities: list = []; nearby: list = []
-    extra_specs: list = []
+    fields: dict = Field({}, max_length=100); features: list = Field([], max_length=100)
+    amenities: list = Field([], max_length=100); nearby: list = Field([], max_length=100)
+    extra_specs: list = Field([], max_length=100)
 class CaptureIn(BaseModel):
-    source_url: str | None = None; title: str = ""; html: str | None = None
-    text: str | None = None; image_urls: list[str] = []; captured_at: str | None = None
+    source_url: str | None = Field(None, max_length=2048)
+    title: str = Field("", max_length=1000)
+    html: str | None = Field(None, max_length=2_000_000)
+    text: str | None = Field(None, max_length=2_000_000)
+    image_urls: list[str] = Field([], max_length=200)
+    captured_at: str | None = Field(None, max_length=64)
     # Photo bytes the user's own browser collected on the open listing page
     # (data URLs), so photos arrive even when the photo host blocks
     # server-side downloads. Capped and image-validated on save.
-    image_data: list[str] = []
+    image_data: list[str] = Field([], max_length=60)
+    # Honest per-photo collection failures from the capture script, so a
+    # partial photo set is reported instead of silently looking complete.
+    photo_failures: list = Field([], max_length=200)
+    photo_report: dict | list | None = None
 class PropertyPatchIn(BaseModel):
-    fields: dict = {}; features: list | None = None; amenities: list | None = None
-    nearby: list | None = None; extra_specs: list | None = None; status: str | None = None
+    fields: dict = Field({}, max_length=100)
+    features: list | None = Field(None, max_length=100)
+    amenities: list | None = Field(None, max_length=100)
+    nearby: list | None = Field(None, max_length=100)
+    extra_specs: list | None = Field(None, max_length=100); status: str | None = None
 class AttestIn(BaseModel): authorized: bool
 class ImagePatchIn(BaseModel):
-    caption: str | None = None; included: bool | None = None; is_main: bool | None = None; sort_order: int | None = None
+    caption: str | None = Field(None, max_length=500); included: bool | None = None; is_main: bool | None = None; sort_order: int | None = None
     rights_status: str | None = None; auto_clean: bool | None = None; confirm_rights: bool | None = None
     # Track F checker contract: per-image enhancement toggle and
     # user classification verdict (own_branding keep-teach / platform /
@@ -453,21 +577,23 @@ class ImagePatchIn(BaseModel):
     enhanced: bool | None = None; wm_class: str | None = None
 class CleanIn(BaseModel):
     confirm_rights: bool = False; prefer: str = "auto"
-class ReorderIn(BaseModel): property_id: str; ordered_ids: list[str]
+class ReorderIn(BaseModel): property_id: str; ordered_ids: list[str] = Field(max_length=500)
 class TransformIn(BaseModel): rotate: int = 0; crop: dict | None = None
 class BrandingProposeIn(BaseModel): property_id: str; profile_id: str
 class BrandingApplyIn(BaseModel):
-    property_id: str; profile_id: str; change_ids: list[str] = []
+    property_id: str; profile_id: str; change_ids: list[str] = Field([], max_length=200)
     attestation: bool = False; add_source_credit: bool = False
 class BrochureIn(BaseModel):
     property_id: str; profile_id: str | None = None; template_id: str = brochure_mod.DEFAULT_TEMPLATE_ID
-    layout: str = "a4"; language: str = "en"; title: str = ""; settings: dict = {}
+    layout: str = "a4"; language: str = "en"; title: str = Field("", max_length=500)
+    settings: dict = Field({}, max_length=100)
 class BrochurePatchIn(BaseModel):
     template_id: str | None = None; layout: str | None = None; language: str | None = None
-    profile_id: str | None = None; title: str | None = None; settings: dict | None = None; status: str | None = None
+    profile_id: str | None = None; title: str | None = Field(None, max_length=500)
+    settings: dict | None = Field(None, max_length=100); status: str | None = None
 class RenderIn(BaseModel): format: str = "pdf"
 class AiPolishIn(BaseModel): property_id: str
-class PresetIn(BaseModel): name: str; data: dict = {}
+class PresetIn(BaseModel): name: str = Field(min_length=1, max_length=200); data: dict = Field({}, max_length=100)
 
 # ---------- auth ----------
 _login_attempts: dict = {}
@@ -478,13 +604,21 @@ def _rate_limit(key: str, limit: int, window: int = 600):
     if len(hits) >= limit:
         err(429, "Too many attempts.", "rate_limited", "Wait a few minutes and try again.")
     hits.append(now); _rate_hits[key] = hits
-    if len(_rate_hits) > 5000:
-        for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > window]:
+    if len(_rate_hits) > 1000:
+        # Bound memory: keys are attacker-chosen (IP+email), so expired
+        # entries must not accumulate for the life of the process.
+        for k in [k for k, v in _rate_hits.items()
+                  if not v or now - v[-1] > window]:
             _rate_hits.pop(k, None)
 
 @app.post("/api/auth/register")
 def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
-    _rate_limit("register:" + (request.client.host if request.client else "?") + ":" + body.email.lower(), 10)
+    _ip = request.client.host if request.client else "?"
+    # Generous per-IP ceiling (shared office NATs register many users):
+    # bounds a scripted account-creation flood without locking out a
+    # legitimate burst. The tight limit stays per IP+email below.
+    _rate_limit("register-ip:" + _ip, 300)
+    _rate_limit("register:" + _ip + ":" + body.email.lower(), 10)
     email = body.email.lower()
     if db.scalar(select(models.User).where(models.User.email == email)):
         err(409, "An account with this email already exists.", "exists", "Sign in instead, or use password reset.")
@@ -507,6 +641,10 @@ def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     ip = request.client.host if request.client else "?"
     now = time.time()
+    if len(_login_attempts) > 1000:
+        for k in [k for k, v in _login_attempts.items()
+                  if not v or now - v[-1] > 600]:
+            _login_attempts.pop(k, None)
     attempts = [t for t in _login_attempts.get(ip, []) if now - t < 600]
     if len(attempts) >= 20:
         err(429, "Too many sign-in attempts.", "rate_limited", "Wait 10 minutes and try again.")
@@ -569,7 +707,7 @@ def refresh(request: Request, db: Session = Depends(get_db)):
     token = request.cookies.get("app_refresh", "")
     data = security.decode_token(token, "refresh")
     if not data: err(401, "Session expired.", "unauthorized", "Sign in again.")
-    user = db.get(models.User, data["sub"])
+    user = db.get(models.User, data.get("sub") or "")
     if not user or user.refresh_jti != data.get("jti"):
         err(401, "Session expired or revoked.", "unauthorized", "Sign in again.")
     new_token, jti = security.make_refresh(user); user.refresh_jti = jti; db.commit()
@@ -580,6 +718,18 @@ def refresh(request: Request, db: Session = Depends(get_db)):
 def me(db: Session = Depends(get_db), user=Depends(current_user)):
     org = db.get(models.Organization, user.org_id)
     return {"user": user_json(user), "organization": org_json(org), "role": user.role}
+
+def _write_reset_log(email, text):
+    # The log holds live reset tokens: create it owner-only (0600)
+    # instead of inheriting the process umask.
+    path = config.DATA_DIR / "password-reset.log"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.chmod(path, 0o600)
+    except Exception:
+        pass
+    with os.fdopen(fd, "a") as f:
+        f.write(f"{datetime.now(timezone.utc).isoformat()} {email} {text}\n")
 
 @app.post("/api/auth/password-reset/request")
 def reset_request(body: ResetRequestIn, request: Request, db: Session = Depends(get_db)):
@@ -600,12 +750,10 @@ def reset_request(body: ResetRequestIn, request: Request, db: Session = Depends(
                     if config.SMTP_USER: s.login(config.SMTP_USER, config.SMTP_PASSWORD)
                     s.send_message(msg)
             except Exception:
-                with open(config.DATA_DIR / "password-reset.log", "a") as f:
-                    f.write(f"{datetime.now(timezone.utc).isoformat()} {user.email} {text}\n")
+                _write_reset_log(user.email, text)
         else:
             # Local/self-hosted mode: admin reads the server log file. Never returned by the API.
-            with open(config.DATA_DIR / "password-reset.log", "a") as f:
-                f.write(f"{datetime.now(timezone.utc).isoformat()} {user.email} {text}\n")
+            _write_reset_log(user.email, text)
     return {"message": "If that email has an account, a reset token has been sent (or written to the server log in local mode)."}
 
 @app.post("/api/auth/password-reset/confirm")
@@ -657,7 +805,7 @@ def dashboard(db: Session = Depends(get_db), user=Depends(current_user)):
     return {"counts": {"brochures": count(models.Brochure, models.Brochure.deleted_at.is_(None)),
                        "drafts": count(models.Brochure, models.Brochure.status == "draft", models.Brochure.deleted_at.is_(None)),
                        "properties": count(models.Property), "images": count(models.PropertyImage)},
-            "recent_brochures": [brochure_json(b) for b in recent_b],
+            "recent_brochures": [brochure_json(b, db) for b in recent_b],
             "recent_properties": [property_json(db, p) for p in recent_p],
             "usage": {"storage_bytes": storage}}
 
@@ -692,9 +840,9 @@ _SETTINGS_ENHANCE_OPTION_KEYS = {"exif", "exposure", "denoise", "sharpen"}
 def _settings_str(v, limit=500):
     return str(v)[:limit] if isinstance(v, str) else None
 
-@app.put("/api/settings")
-def put_settings(body: dict, db: Session = Depends(get_db), user=Depends(current_user)):
-    require_role(user, "owner", "admin")
+def _apply_settings(db, user, body):
+    """Allow-listed settings merge shared by PUT /api/settings and
+    backup restore. Caller commits."""
     if not isinstance(body, dict):
         err(400, "Settings must be an object.", "validation", "Send the settings to change.")
     row, current = get_settings(db, user.org_id)
@@ -780,7 +928,14 @@ def put_settings(body: dict, db: Session = Depends(get_db), user=Depends(current
         # unknown top-level keys are ignored (allow-list)
     if enhance_changed:
         _invalidate_rendered(db, org_id=user.org_id)
-    row.data = current; audit(db, user, "settings_update", ""); db.commit()
+    row.data = current
+    return current
+
+@app.put("/api/settings")
+def put_settings(body: dict, db: Session = Depends(get_db), user=Depends(current_user)):
+    require_role(user, "owner", "admin")
+    current = _apply_settings(db, user, body)
+    audit(db, user, "settings_update", ""); db.commit()
     return _settings_out(current)
 
 @app.get("/api/audit")
@@ -935,6 +1090,145 @@ def _field_dicts(items, source, source_ref=""):
     return out
 
 
+def _filter_embedded_photos(blobs):
+    """Capture/saved-page photo bytes -> real listing photos only.
+
+    Drops tiny images by ACTUAL dimensions (<200px on either side —
+    96x96 icons and map thumbnails the capture script swept up),
+    unreadable payloads, exact duplicates and near-duplicates (phash
+    distance <= 5, keeping the larger copy). Kept photos are sorted
+    largest-first so the main photo is the largest real photo.
+    Returns (kept_blobs, stats). Rights handling is untouched: kept
+    photos still enter with unknown rights and the rights-gated
+    watermark check, exactly as before."""
+    from PIL import Image
+    kept = []  # {blob, area, phash, digest}
+    stats = {"small": 0, "duplicates": 0, "unreadable": 0}
+    seen_digests = set()
+    for blob in blobs or []:
+        if not blob:
+            continue
+        digest = hashlib.sha256(blob).hexdigest()
+        if digest in seen_digests:
+            stats["duplicates"] += 1
+            continue
+        seen_digests.add(digest)
+        try:
+            with Image.open(io.BytesIO(blob)) as img:
+                img.verify()
+            with Image.open(io.BytesIO(blob)) as img:
+                width, height = img.size
+                img_hash = phash(img.convert("RGB"))
+        except Exception:
+            stats["unreadable"] += 1
+            continue
+        if width < 200 or height < 200:
+            stats["small"] += 1
+            continue
+        area = width * height
+        dup_at = None
+        for i, entry in enumerate(kept):
+            if phash_distance(entry["phash"], img_hash) <= 5:
+                dup_at = i
+                break
+        if dup_at is not None:
+            stats["duplicates"] += 1
+            if area > kept[dup_at]["area"]:
+                kept[dup_at] = {"blob": blob, "area": area,
+                                "phash": img_hash, "digest": digest}
+            continue
+        kept.append({"blob": blob, "area": area,
+                     "phash": img_hash, "digest": digest})
+    kept.sort(key=lambda e: (e["area"], len(e["blob"])), reverse=True)
+    stats["phashes"] = [e["phash"] for e in kept]
+    stats["digests"] = {e["digest"] for e in kept}
+    return [e["blob"] for e in kept], stats
+
+
+def _embedded_filter_warnings(stats) -> list:
+    out = []
+    if stats.get("small"):
+        out.append(f"{stats['small']} tiny image(s) under 200px were skipped — "
+                   "they were icons or map thumbnails, not listing photos.")
+    if stats.get("duplicates"):
+        out.append(f"{stats['duplicates']} duplicate photo(s) were skipped; "
+                   "each photo is included once, largest copy kept.")
+    if stats.get("unreadable"):
+        out.append(f"{stats['unreadable']} captured photo(s) could not be read "
+                   "and were skipped.")
+    return out
+
+
+def _photo_failure_warning(data: dict, saved_urls=None):
+    """Honest warning from a capture payload's photo_failures /
+    photo_report, or None when the capture reported no failures.
+
+    A failure entry naming a photo whose bytes did arrive and were
+    saved (saved_urls) is not a missing photo and never warns:
+    warning is only for really missing photos. A bare count in
+    photo_report is reduced only by URL-identified saved failures
+    from the same payload, never by the saved-photo count alone."""
+    saved_keys = {extraction._image_variant_key(u)
+                  for u in (saved_urls or []) if u}
+    saved_exact = {str(u) for u in (saved_urls or []) if u}
+
+    def _is_saved(item):
+        if not isinstance(item, dict):
+            return False
+        url = str(item.get("url") or item.get("src") or "")
+        return bool(url) and (url in saved_exact
+                              or extraction._image_variant_key(url)
+                              in saved_keys)
+
+    def scan(value):
+        # (list_count, numeric_count, reasons, saved_filtered):
+        # list counts already exclude saved photos; numeric counts
+        # do not, so they are reconciled separately below.
+        list_count, numeric_count, reasons, saved_filtered = 0, 0, [], 0
+        if isinstance(value, list):
+            items = [i for i in value if not _is_saved(i)]
+            saved_filtered = len(value) - len(items)
+            list_count = len(items)
+            for item in items:
+                reason = ""
+                if isinstance(item, str):
+                    reason = item
+                elif isinstance(item, dict):
+                    for key in ("reason", "error", "message", "status", "code"):
+                        if item.get(key):
+                            reason = str(item[key])
+                            break
+                reason = re.sub(r"https?://\S+", "", reason).strip()[:60]
+                if reason and reason not in reasons and len(reasons) < 3:
+                    reasons.append(reason)
+        elif isinstance(value, dict):
+            for key in ("failures", "failed", "errors", "failure_count",
+                        "failed_count", "photos_failed"):
+                v = value.get(key)
+                if isinstance(v, list):
+                    sub_list, _sub_num, sub_reasons, sub_saved = scan(v)
+                    list_count = max(list_count, sub_list)
+                    saved_filtered = max(saved_filtered, sub_saved)
+                    reasons += [r for r in sub_reasons if r not in reasons]
+                elif isinstance(v, (int, float)) and v:
+                    numeric_count = max(numeric_count, int(v))
+        return list_count, numeric_count, reasons[:3], saved_filtered
+    list_a, _num_a, reasons_a, saved_a = scan(data.get("photo_failures"))
+    list_b, num_b, reasons_b, saved_b = scan(data.get("photo_report"))
+    # A numeric photo_report count describing the same failures as
+    # the URL list must not resurrect saved photos as missing.
+    count = max(list_a, list_b,
+                max(0, num_b - max(saved_a, saved_b)))
+    reasons_a = reasons_a or reasons_b
+    if not count:
+        return None
+    reasons = reasons_a or reasons_b
+    detail = f" ({'; '.join(reasons)})" if reasons else ""
+    return (f"The capture could not collect {count} photo(s) from the page"
+            f"{detail}; the photos that were collected are included — "
+            "upload any missing photos yourself.")
+
+
 def save_extracted(db, user, result, source_url=None, method="url", cancel_check=None):
     fields = dict(result.get("fields") or {})
     # Split features/amenities/nearby even if a caller merged them.
@@ -970,13 +1264,16 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
         warnings=warnings, conflicts=result.get("conflicts") or [],
         completeness=calc_completeness(fields))
     db.add(prop); db.flush(); db.commit()
-    # Embedded photos from a saved .mhtml / capture (already on the user's disk)
-    seen_hashes = set()
-    for data in result.get("embedded_images") or []:
-        digest = __import__("hashlib").sha256(data).hexdigest()
-        if digest in seen_hashes:
-            continue  # same photo captured twice (bytes + saved page)
-        seen_hashes.add(digest)
+    # Embedded photos from a saved .mhtml / capture (already on the
+    # user's disk): filtered by actual dimensions, exact + near-
+    # duplicate dedupe, largest first (so the main photo is the
+    # largest real photo, not a 96x96 icon that arrived first).
+    embedded_kept, embedded_stats = _filter_embedded_photos(
+        result.get("embedded_images") or [])
+    warnings += _embedded_filter_warnings(embedded_stats)
+    seen_hashes = set(embedded_stats["digests"])
+    existing_phashes = list(embedded_stats["phashes"])
+    for data in embedded_kept:
         try:
             add_image_bytes(db, user, prop, data, source="upload")
         except Exception:
@@ -985,12 +1282,25 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
     # Policy/robots/rate-limit/size/content-type all honoured; per-photo
     # failures are reported, never silently swallowed.
     if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") == "1" and result.get("images"):
-        added, failures = 0, []
+        added, failures, skipped_junk, attempted = 0, [], 0, 0
         for url in list(result["images"][:60]) + [u for u in (result.get("floor_plan_images") or []) if u not in result["images"]][:10]:
             if cancel_check and cancel_check():
                 raise InterruptedError("Cancelled by user.")
             try:
+                if extraction._is_junk_image_url(url):
+                    skipped_junk += 1
+                    continue  # map/icon/logo/avatar/ad/tiny — not a photo
+                attempted += 1
                 if extraction.policy_blocked(url):
+                    if embedded_kept:
+                        # The capture already brought the photo bytes;
+                        # re-downloading the same photos from a site
+                        # whose terms block automated reading only
+                        # manufactures "25 photos could not be
+                        # downloaded" failures. Skip silently — any
+                        # genuinely missing photos are reported by the
+                        # capture's own photo-failure report.
+                        continue
                     failures.append("a photo on a site whose terms do not allow automated reading")
                     continue
                 current = extraction.validate_url(url)
@@ -1011,6 +1321,15 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
                                     raise extraction.BlockedError(
                                         "Photo redirect to a policy-blocked site.")
                                 current = extraction.validate_url(nxt)
+                                # Redirect hops get the same robots +
+                                # rate-limit checks as the first URL:
+                                # a redirect must not launder a photo
+                                # fetch past another host's robots.txt.
+                                if not extraction.robots_allowed(current):
+                                    raise extraction.BlockedError(
+                                        "Photo redirect blocked by robots.txt.")
+                                extraction._rate_limit(
+                                    extraction.urlparse(current).hostname or "")
                                 continue
                             if r.status_code != 200:
                                 raise ValueError(f"HTTP {r.status_code}")
@@ -1021,16 +1340,47 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
                             break
                 if data is None:
                     raise ValueError("too many redirects")
-                if __import__("hashlib").sha256(data).hexdigest() in seen_hashes:
+                if hashlib.sha256(data).hexdigest() in seen_hashes:
                     continue  # already saved from captured bytes
-                seen_hashes.add(__import__("hashlib").sha256(data).hexdigest())
-                add_image_bytes(db, user, prop, data, source="url", source_url=current,
+                # Actual dimensions + near-duplicate check: a downloaded
+                # icon/map thumbnail or a second copy of a captured
+                # photo is skipped, never imported as another photo.
+                try:
+                    from PIL import Image as _PILImage
+                    with _PILImage.open(io.BytesIO(data)) as _img:
+                        _w, _h = _img.size
+                        _hash = phash(_img.convert("RGB"))
+                except Exception:
+                    _w = _h = 0
+                    _hash = ""
+                if _w and (_w < 200 or _h < 200):
+                    skipped_junk += 1
+                    continue
+                if _hash and any(phash_distance(p, _hash) <= 5
+                                 for p in existing_phashes if p):
+                    continue  # near-duplicate of a photo already saved
+                seen_hashes.add(hashlib.sha256(data).hexdigest())
+                im = add_image_bytes(db, user, prop, data, source="url", source_url=current,
                                 caption="Floor plan" if url in (result.get("floor_plan_images") or []) else ""); db.commit()
+                if getattr(im, "phash", ""):
+                    existing_phashes.append(im.phash)
                 added += 1
             except InterruptedError:
                 raise
             except Exception as e:
                 failures.append(type(e).__name__)
+        if skipped_junk:
+            warnings.append(
+                f"{skipped_junk} tiny image(s) under 200px were skipped — "
+                "they were icons or map thumbnails, not listing photos.")
+        if failures and embedded_kept:
+            # Backstop for saved-page embeds (no link alignment):
+            # photos already saved from embedded bytes are not
+            # missing, so only failures beyond the saved count can
+            # be really missing photos. "6 could not be downloaded"
+            # while all 6 were saved must never warn.
+            _missing = max(0, attempted - (len(embedded_kept) + added))
+            failures = failures[:_missing]
         if failures:
             warnings.append(
                 f"{len(failures)} photo(s) could not be downloaded "
@@ -1045,7 +1395,8 @@ def save_extracted(db, user, result, source_url=None, method="url", cancel_check
             fields=fields, conflicts=prop.conflicts)
     photo_count = db.scalar(select(func.count(models.PropertyImage.id)).where(
         models.PropertyImage.property_id == prop.id)) or 0
-    if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") != "1" and result.get("images"):
+    if os.environ.get("BROCHURE_DOWNLOAD_IMAGES", "1") != "1" \
+            and result.get("images") and not embedded_kept:
         warnings.append("Photos were found but photo download is turned off on this "
                         "server; upload your own photos.")
         prop.warnings = warnings
@@ -1075,7 +1426,9 @@ def add_image_bytes(db, user, prop, data: bytes, source="upload", source_url=Non
         file_path=rel(result["optimized"]), original_path=rel(result["original"]),
         thumb_path=rel(result["thumb"]), width=result["width"], height=result["height"],
         bytes=result["bytes"], caption=caption, included=True,
-        is_main=(len(existing) == 0), sort_order=len(existing), warnings=warnings,
+        is_main=not any(ex.is_main for ex in existing),
+        sort_order=(max((ex.sort_order or 0) for ex in existing) + 1) if existing else 0,
+        warnings=warnings,
         phash=result["phash"], source=source, source_url=source_url,
         content_hash=wm.content_hash_of(data),
         source_site=wm.source_site_of(source_url or getattr(prop, "source_url", None)),
@@ -1222,6 +1575,20 @@ def _decode_upload(data: bytes) -> str:
 def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
     """Shared capture import (bookmarklet JSON / uploaded capture file).
     Authenticated in-app only; no token ever lives on a third-party site."""
+    # Uploaded capture JSON bypasses the CaptureIn schema, so types are
+    # checked here: a dict/list in a string field used to 500 deep in
+    # the extractor instead of returning a clean 400.
+    if not isinstance(data, dict):
+        err(400, "That capture file is not valid.", "bad_capture",
+            "Upload the capture file the bookmarklet saved, or paste the listing text.")
+    for _k in ("source_url", "title", "html", "text"):
+        if data.get(_k) is not None and not isinstance(data.get(_k), str):
+            err(400, "That capture file is not valid.", "bad_capture",
+                "Upload the capture file the bookmarklet saved, or paste the listing text.")
+    for _k in ("image_urls", "image_data", "photo_failures"):
+        if data.get(_k) is not None and not isinstance(data.get(_k), list):
+            err(400, "That capture file is not valid.", "bad_capture",
+                "Upload the capture file the bookmarklet saved, or paste the listing text.")
     source_url_raw = data.get("source_url") or ""
     try:
         source_url = extraction.validate_source_url(source_url_raw)
@@ -1235,12 +1602,17 @@ def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
     if len(html) > 2_000_000 or len(text) > 2_000_000:
         err(413, "Captured content is too large.", "too_large",
             "Capture just the listing page, or paste its text.")
-    image_urls, bad_images = [], 0
-    for u in (data.get("image_urls") or [])[:60]:
+    image_urls, bad_image_idx, junk_image_idx = [], set(), set()
+    for _i, u in enumerate((data.get("image_urls") or [])[:60]):
         try:
-            image_urls.append(extraction.validate_source_url(u))
+            valid = extraction.validate_source_url(u)
         except Exception:
-            bad_images += 1
+            bad_image_idx.add(_i)
+            continue
+        if valid and extraction._is_junk_image_url(valid):
+            junk_image_idx.add(_i)  # map/icon/logo/avatar/ad/tiny link
+            continue
+        image_urls.append(valid)
     try:
         if html.strip():
             result = extraction.extract_from_html(html, source_url or "", method=method)
@@ -1269,14 +1641,18 @@ def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
     merged = [(u, 0) for u in result["images"]] + \
              [(u, 0) for u in image_urls if u]
     result["images"] = extraction._dedupe_image_variants(merged)
-    if bad_images:
-        result.setdefault("warnings", []).append(
-            f"{bad_images} captured photo link(s) were not valid and were skipped.")
+    # Bad/junk link warnings are added after the embedded-photo
+    # pass below, excluding links whose photo bytes were saved.
     # Photo bytes captured by the user's browser (one-click route).
+    # image_data[i] belongs to image_urls[i] ('' when that photo
+    # could not be copied), so keep the index: a photo whose bytes
+    # arrived and were saved must never be re-downloaded from its
+    # link or reported as a download/collection failure.
     embedded = []
+    embedded_indexed = []  # (image_urls index, blob)
     embedded_total = 0
     _b64_cap = (config.MAX_IMAGE_BYTES * 4 // 3) + 1024
-    for item in (data.get("image_data") or [])[:60]:
+    for _idx, item in enumerate((data.get("image_data") or [])[:60]):
         if embedded_total >= 60 * 1024 * 1024:
             break  # aggregate cap: one capture cannot exhaust memory/disk
         try:
@@ -1290,9 +1666,67 @@ def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
             continue
         if blob and len(blob) <= config.MAX_IMAGE_BYTES:
             embedded.append(blob)
+            embedded_indexed.append((_idx, blob))
             embedded_total += len(blob)
+    # Actual-dimension filter + exact/near-duplicate dedupe, largest
+    # first (main photo = largest real photo). save_extracted applies
+    # the same filter for saved-page embeds; here it also makes the
+    # empty-capture check below honest when every byte was junk.
+    embedded, embedded_stats = _filter_embedded_photos(embedded)
+    result.setdefault("warnings", []).extend(
+        _embedded_filter_warnings(embedded_stats))
+    # Which aligned photo links are already saved from their bytes?
+    # Exact copies and near-duplicates of a kept photo count as
+    # saved; a filtered-out tiny/unreadable copy does not.
+    _raw_image_urls = (data.get("image_urls") or [])[:60]
+    saved_photo_urls, saved_photo_idx = [], set()
+    for _idx, _blob in embedded_indexed:
+        if _idx >= len(_raw_image_urls) or not _raw_image_urls[_idx]:
+            continue
+        _saved = hashlib.sha256(_blob).hexdigest() in \
+            embedded_stats["digests"]
+        if not _saved and embedded_stats["phashes"]:
+            try:
+                from PIL import Image as _PILImage
+                with _PILImage.open(io.BytesIO(_blob)) as _img:
+                    _hash = phash(_img.convert("RGB"))
+                _saved = any(phash_distance(p, _hash) <= 5
+                             for p in embedded_stats["phashes"] if p)
+            except Exception:
+                _saved = False
+        if _saved:
+            saved_photo_urls.append(str(_raw_image_urls[_idx]))
+            saved_photo_idx.add(_idx)
     if embedded:
         result["embedded_images"] = embedded
+        # Photo bytes already arrived from the user's browser: never
+        # re-download the same photos — from a policy-blocked host
+        # (terms-blocked failures) or any other host (the saved
+        # photos were reported as "6 could not be downloaded").
+        _saved_keys = {extraction._image_variant_key(u)
+                       for u in saved_photo_urls}
+        result["images"] = [
+            u for u in result["images"]
+            if not extraction.policy_blocked(u)
+            and extraction._image_variant_key(u) not in _saved_keys]
+        if result.get("floor_plan_images"):
+            result["floor_plan_images"] = [
+                u for u in result["floor_plan_images"]
+                if not extraction.policy_blocked(u)
+                and extraction._image_variant_key(u) not in _saved_keys]
+    _bad = len(bad_image_idx - saved_photo_idx)
+    if _bad:
+        result.setdefault("warnings", []).append(
+            f"{_bad} captured photo link(s) were not valid and were skipped.")
+    _junk = len(junk_image_idx - saved_photo_idx)
+    if _junk:
+        result.setdefault("warnings", []).append(
+            f"{_junk} captured image link(s) were skipped because they "
+            "were maps, icons or tiny thumbnails, not listing photos.")
+    failure_warning = _photo_failure_warning(
+        data, saved_urls=saved_photo_urls)
+    if failure_warning:
+        result.setdefault("warnings", []).append(failure_warning)
     fields_count = extraction.extraction_metadata(fields=result["fields"])["fields_count"]
     if fields_count == 0 and not result["images"] and not embedded:
         _empty_extraction_err(method, source_url or "")
@@ -1300,7 +1734,8 @@ def _save_capture(db, user, data: dict, method="bookmarklet_capture"):
     result["adapter"] = result.get("adapter") or adapter
     result["extraction"] = extraction.extraction_metadata(
         site=site, adapter=result["adapter"], method=method, fields=result["fields"],
-        photos_count=len(result["images"]), conflicts=result.get("conflicts") or [])
+        photos_count=len(result["images"]) + len(embedded),
+        conflicts=result.get("conflicts") or [])
     if data.get("captured_at"):
         result["extraction"]["captured_at"] = str(data["captured_at"])[:64]
     prop = save_extracted(db, user, result, source_url, method=method)
@@ -1492,17 +1927,19 @@ def extract_manual(body: ManualIn, db: Session = Depends(get_db), user=Depends(c
     if not fields:
         _empty_extraction_err("manual")
     features, amenities, nearby = split_features(
-        [f.get("value") if isinstance(f, dict) else f for f in body.features])
-    for name in body.amenities or []:
+        [f.get("value") if isinstance(f, dict) else f
+         for f in _validate_list_items(body.features, "features")])
+    for name in _validate_list_items(body.amenities, "amenities"):
         v = name.get("value") if isinstance(name, dict) else name
         if v and v not in amenities:
             amenities.append(v)
-    for name in body.nearby or []:
+    for name in _validate_list_items(body.nearby, "nearby"):
         v = name.get("value") if isinstance(name, dict) else name
         if v and v not in nearby:
             nearby.append(v)
     result = {"fields": fields, "features": features, "amenities": amenities,
-              "nearby": nearby, "extra_specs": body.extra_specs or [],
+              "nearby": nearby,
+              "extra_specs": _validate_list_items(body.extra_specs, "extra_specs"),
               "warnings": [], "conflicts": [], "images": [],
               "previous_branding": {}, "adapter": "manual",
               "extraction": extraction.extraction_metadata(
@@ -1549,22 +1986,64 @@ def patch_property(property_id: str, body: PropertyPatchIn, db: Session = Depend
             _val = _validate_field_value(k, _val)
             v = {**v, "value": _val} if isinstance(v, dict) else _val
         if isinstance(v, dict):
-            old = fields.get(k, {})
-            fields[k] = {**old, **v}
-            if "value" in v and v.get("verified_by_user") is None:
+            # Only known provenance keys are stored: arbitrary keys
+            # would bloat the JSON and a stale original_text must not
+            # survive a value change it no longer describes.
+            clean = {}
+            for pk in ("value", "unit", "source", "source_ref",
+                       "confidence", "verified_by_user", "original_text"):
+                if pk not in v:
+                    continue
+                pv = v[pk]
+                if pk == "confidence":
+                    try:
+                        pv = min(1.0, max(0.0, float(pv)))
+                    except (TypeError, ValueError):
+                        continue
+                elif pk == "verified_by_user":
+                    pv = bool(pv)
+                elif pk in ("unit", "source", "source_ref", "original_text"):
+                    pv = str(pv)[:2000] if pv is not None else None
+                clean[pk] = pv
+            old = fields.get(k, {}) if isinstance(fields.get(k), dict) else {}
+            fields[k] = {**old, **clean}
+            if "value" in clean and "original_text" not in clean:
+                fields[k].pop("original_text", None)
+            if "value" in clean and clean.get("verified_by_user") is None:
                 fields[k]["verified_by_user"] = True
         else:
             fields[k] = make_field(v, "manual", "", 1.0, verified=True)
     p.fields = fields
+    # Picking a value in Check details resolves that field's
+    # conflict: the user has chosen, so it no longer blocks the
+    # brochure/PDF. Clearing a field does not resolve anything.
+    _picked = {k for k, v in (body.fields or {}).items()
+               if (v.get("value") if isinstance(v, dict) else v)
+               not in (None, "")}
+    if _picked and p.conflicts:
+        p.conflicts = [c for c in p.conflicts
+                       if not (isinstance(c, dict)
+                               and c.get("field") in _picked)]
+        if not p.conflicts:
+            p.warnings = [w for w in (p.warnings or [])
+                          if not str(w).startswith(
+                              "Some values conflict between sources")]
     if body.features is not None:
-        p.features = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f for f in body.features]
+        p.features = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f
+                      for f in _validate_list_items(body.features, "features")]
     if body.amenities is not None:
-        p.amenities = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f for f in body.amenities]
+        p.amenities = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f
+                       for f in _validate_list_items(body.amenities, "amenities")]
     if body.nearby is not None:
-        p.nearby = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f for f in body.nearby]
+        p.nearby = [make_field(f, "manual", "", 1.0, verified=True) if isinstance(f, str) else f
+                    for f in _validate_list_items(body.nearby, "nearby")]
     if body.extra_specs is not None:
-        p.extra_specs = body.extra_specs
-    if body.status: p.status = body.status
+        p.extra_specs = _validate_list_items(body.extra_specs, "extra_specs")
+    if body.status:
+        if body.status not in ("review", "ready"):
+            err(400, "Status must be 'review' or 'ready'.", "validation",
+                "Choose a valid property status.")
+        p.status = body.status
     p.completeness = calc_completeness(fields)
     _clear_rendered(db, [b.id for b in db.scalars(select(models.Brochure).where(
         models.Brochure.property_id == p.id)).all()])
@@ -1608,6 +2087,13 @@ async def upload_images(property_id: str, files: list[UploadFile] = File(...),
                         db: Session = Depends(get_db), user=Depends(current_user)):
     p = org_get(db, models.Property, property_id, user, "Property")
     out, errors = [], []
+    if not files:
+        err(400, "No photos were selected.", "bad_image",
+            "Choose at least one JPEG, PNG or WebP photo.")
+    if len(files) > 30:
+        errors.append({"file": f"{len(files) - 30} more photo(s)",
+                       "error": "Only the first 30 photos are added at a time; "
+                                "upload the rest separately."})
     for f in files[:30]:
         try:
             data = await _read_capped(f, config.MAX_IMAGE_BYTES)
@@ -1840,6 +2326,10 @@ def use_cleaned(image_id: str, db: Session = Depends(get_db), user=Depends(curre
     if not im.cleaned_path or not abs_path(im.cleaned_path, user.org_id).exists():
         err(409, "There is no cleaned copy to use yet.", "no_cleaned_copy",
             "Run Clean first (with reuse rights confirmed), then choose the cleaned copy.")
+    if not wm.cleaned_copy_usable(im):
+        err(409, "This cleaned copy damaged the photo and cannot be used.",
+            "damaged_not_usable",
+            "Clean the photo again, replace it, or keep the original.")
     im.clean_status = "cleaned"; im.clean_progress = 1.0
     im.clean_error = ""; im.clean_error_code = ""
     im.clean_updated_at = wm.now()
@@ -2250,7 +2740,10 @@ async def taught_mark_add(file: UploadFile = File(...),
     except Exception:
         err(400, "That logo image could not be read.", "bad_image",
             "Upload a clear PNG or JPG of the logo/mark itself.")
-    mark = wm.store_taught_mark(db, user, template, name, kind)
+    try:
+        mark = wm.store_taught_mark(db, user, template, name, kind)
+    except ValueError as e:
+        err(400, str(e), "validation", "Remove an old taught mark and try again.")
     audit(db, user, "taught_mark_add",
           f"kind={kind} name={mark['name']} hash={mark['logo_hash'][:12]}")
     db.commit()
@@ -2280,10 +2773,17 @@ def taught_mark_delete(mark_id: str, db: Session = Depends(get_db),
 @app.post("/api/images/reorder")
 def reorder_images(body: ReorderIn, db: Session = Depends(get_db), user=Depends(current_user)):
     p = org_get(db, models.Property, body.property_id, user, "Property")
-    for idx, iid in enumerate(body.ordered_ids):
-        im = db.get(models.PropertyImage, iid)
-        if im and im.org_id == user.org_id and im.property_id == p.id:
-            im.sort_order = idx
+    rows = db.scalars(select(models.PropertyImage).where(
+        models.PropertyImage.property_id == p.id)
+        .order_by(models.PropertyImage.sort_order)).all()
+    by_id = {im.id: im for im in rows}
+    ordered, seen = [], set()
+    for iid in body.ordered_ids:
+        if iid in by_id and iid not in seen:
+            ordered.append(by_id[iid]); seen.add(iid)
+    ordered += [im for im in rows if im.id not in seen]
+    for idx, im in enumerate(ordered):
+        im.sort_order = idx
     _invalidate_rendered(db, property_id=p.id)
     db.commit(); return {"message": "Order saved."}
 
@@ -2306,18 +2806,13 @@ def transform(image_id: str, body: TransformIn, db: Session = Depends(get_db), u
         make_thumb(dest, _tdest); im.thumb_path = rel(_tdest)
     except Exception:
         pass
-    if old_path and old_path != im.file_path:
-        try: abs_path(old_path, user.org_id).unlink(missing_ok=True)
-        except Exception: pass
+    _superseded = [old_path] if old_path and old_path != im.file_path else []
     # Content changed: previous clean no longer matches. Reset and re-check.
-    for rp in (im.cleaned_path, im.cleaned_thumb_path,
+    _superseded += [rp for rp in (im.cleaned_path, im.cleaned_thumb_path,
                getattr(im, "replacement_path", None),
                getattr(im, "replacement_thumb_path", None),
                getattr(im, "enhanced_path", None),
-               getattr(im, "enhanced_thumb_path", None)):
-        if rp:
-            try: abs_path(rp, user.org_id).unlink(missing_ok=True)
-            except Exception: pass
+               getattr(im, "enhanced_thumb_path", None)) if rp]
     im.cleaned_path = None; im.cleaned_thumb_path = None
     im.clean_status = "none"; im.clean_confidence = 0.0; im.clean_method = ""
     im.clean_progress = 0.0; im.clean_regions = []; im.clean_error = ""
@@ -2330,8 +2825,19 @@ def transform(image_id: str, body: TransformIn, db: Session = Depends(get_db), u
     im.enhanced_path = None; im.enhanced_thumb_path = None
     im.enhance_applied = []; im.enhance_base = ""
     im.content_hash = wm.content_hash_of(dest.read_bytes())
+    try:
+        from PIL import Image as _PILImage
+        with _PILImage.open(dest) as _img:
+            im.phash = phash(_img.convert("RGB"))
+    except Exception:
+        im.phash = ""
     _invalidate_rendered(db, property_id=im.property_id)
     db.commit()
+    # Files go only after the DB commit: a failed commit must not
+    # leave the row pointing at deleted files.
+    for rp in _superseded:
+        try: abs_path(rp, user.org_id).unlink(missing_ok=True)
+        except Exception: pass
     if im.auto_clean:
         wms = wm_settings(db, user.org_id)
         wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
@@ -2341,17 +2847,31 @@ def transform(image_id: str, body: TransformIn, db: Session = Depends(get_db), u
 @app.delete("/api/images/{image_id}")
 def delete_image(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
     im = org_get(db, models.PropertyImage, image_id, user, "Image")
-    for rp in (im.file_path, im.original_path, im.thumb_path,
+    _paths = [rp for rp in (im.file_path, im.original_path, im.thumb_path,
                im.cleaned_path, im.cleaned_thumb_path,
                getattr(im, "replacement_path", None),
                getattr(im, "replacement_thumb_path", None),
                getattr(im, "enhanced_path", None),
-               getattr(im, "enhanced_thumb_path", None)):
-        if rp:
-            try: abs_path(rp, user.org_id).unlink(missing_ok=True)
-            except Exception: pass
-    _invalidate_rendered(db, property_id=im.property_id)
-    db.delete(im); db.commit(); return {"message": "Image deleted."}
+               getattr(im, "enhanced_thumb_path", None)) if rp]
+    _prop_id, _was_main = im.property_id, im.is_main
+    _invalidate_rendered(db, property_id=_prop_id)
+    db.delete(im); db.flush()
+    if _was_main:
+        # A property with photos must keep a main photo.
+        nxt = db.scalar(select(models.PropertyImage).where(
+            models.PropertyImage.property_id == _prop_id,
+            models.PropertyImage.included.is_(True))
+            .order_by(models.PropertyImage.sort_order).limit(1)) or db.scalar(
+            select(models.PropertyImage).where(
+                models.PropertyImage.property_id == _prop_id)
+            .order_by(models.PropertyImage.sort_order).limit(1))
+        if nxt:
+            nxt.is_main = True
+    db.commit()
+    for rp in _paths:
+        try: abs_path(rp, user.org_id).unlink(missing_ok=True)
+        except Exception: pass
+    return {"message": "Image deleted."}
 
 @app.post("/api/images/{image_id}/signed-url")
 def signed_url(image_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2403,7 +2923,10 @@ def _image_file(image_id, request, db, kind="effective"):
         rp = wm.effective_rel_path(im)
     path = abs_path(rp, im.org_id)
     if not path.exists(): err(404, "Image file is missing.", "not_found", "Upload the photo again.")
-    return FileResponse(path, media_type="image/jpeg")
+    _media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+              ".webp": "image/webp", ".gif": "image/gif"}.get(
+                  path.suffix.lower(), "image/jpeg")
+    return FileResponse(path, media_type=_media)
 
 @app.get("/api/images/{image_id}/file")
 def image_file(image_id: str, request: Request, db: Session = Depends(get_db)):
@@ -2638,6 +3161,7 @@ def add_revision(db, b, note=""):
 @app.post("/api/brochures")
 def create_brochure(body: BrochureIn, db: Session = Depends(get_db), user=Depends(current_user)):
     prop = org_get(db, models.Property, body.property_id, user, "Property")
+    _require_no_blocking_conflicts(prop)
     if body.profile_id: org_get(db, models.CompanyProfile, body.profile_id, user, "Profile")
     if body.layout not in ("a4", "digital"):
         err(400, "Layout must be 'a4' or 'digital'.", "bad_layout", "Choose A4 print or digital layout.")
@@ -2647,7 +3171,9 @@ def create_brochure(body: BrochureIn, db: Session = Depends(get_db), user=Depend
     body.template_id = _tid  # legacy design migrates to the v2.5 default
     if body.language not in ("en", "ur"):
         err(400, "Language must be 'en' or 'ur'.", "validation", "Choose English or Urdu.")
-    title = body.title or str((prop.fields or {}).get("title", {}).get("value") or "Brochure")
+    _tf = (prop.fields or {}).get("title") if isinstance(prop.fields, dict) else None
+    title = body.title or str(
+        (_tf.get("value") if isinstance(_tf, dict) else _tf) or "Brochure")[:500]
     settings = dict(body.settings or {})
     if body.profile_id and "profile_snapshot" not in settings:
         prof = db.get(models.CompanyProfile, body.profile_id)
@@ -2663,7 +3189,7 @@ def create_brochure(body: BrochureIn, db: Session = Depends(get_db), user=Depend
                 models.PropertyImage.property_id == prop.id)).all():
             if im.auto_clean and im.clean_status == "none" and im.clean_updated_at is None:
                 wm.enqueue_clean(db, user, im, prefer=wms.get("prefer") or "auto")
-    return brochure_json(b)
+    return brochure_json(b, db)
 
 @app.get("/api/brochures")
 def list_brochures(search: str = "", status: str = "", template: str = "", type: str = "",
@@ -2673,14 +3199,17 @@ def list_brochures(search: str = "", status: str = "", template: str = "", type:
     if status: q = q.where(models.Brochure.status == status)
     if template: q = q.where(models.Brochure.template_id == template)
     if type: q = q.where(models.Brochure.layout == type)
-    rows = db.scalars(q.order_by(models.Brochure.updated_at.desc()).limit(500)).all()
     if search:
-        rows = [b for b in rows if search.lower() in (b.title or "").lower()]
-    return [brochure_json(b) for b in rows]
+        # Filter in SQL before the limit: filtering the first 500 in
+        # Python hid older matching brochures from search entirely.
+        _esc = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        q = q.where(models.Brochure.title.ilike(f"%{_esc}%", escape="\\"))
+    rows = db.scalars(q.order_by(models.Brochure.updated_at.desc()).limit(500)).all()
+    return [brochure_json(b, db) for b in rows]
 
 @app.get("/api/brochures/{brochure_id}")
 def get_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
-    return brochure_json(org_get_brochure(db, brochure_id, user))
+    return brochure_json(org_get_brochure(db, brochure_id, user), db)
 
 @app.patch("/api/brochures/{brochure_id}")
 def patch_brochure(brochure_id: str, body: BrochurePatchIn, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2716,12 +3245,17 @@ def patch_brochure(brochure_id: str, body: BrochurePatchIn, db: Session = Depend
     if body.profile_id is not None and body.profile_id:
         prof = db.get(models.CompanyProfile, body.profile_id)
         if prof and prof.org_id == user.org_id:
-            st = dict(b.settings or {}); st["profile_snapshot"] = profile_snapshot(prof)
-            b.settings = st
+            st = dict(b.settings or {})
+            _snap = profile_snapshot(prof)
+            if st.get("profile_snapshot") != _snap:
+                # Same profile re-applied after a profile edit: the
+                # snapshot changed, so rendered files are stale.
+                st["profile_snapshot"] = _snap
+                b.settings = st; changed = True
     if changed:
         b.rendered = {}  # never serve a stale PDF after an edit
         add_revision(db, b, "settings change")
-    db.commit(); return brochure_json(b)
+    db.commit(); return brochure_json(b, db)
 
 @app.delete("/api/brochures/{brochure_id}")
 def delete_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2732,23 +3266,25 @@ def delete_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depend
 @app.post("/api/brochures/{brochure_id}/restore-delete")
 def restore_delete(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
     b = org_get_brochure(db, brochure_id, user, allow_deleted=True)
-    b.deleted_at = None; db.commit(); return brochure_json(b)
+    b.deleted_at = None; db.commit(); return brochure_json(b, db)
 
 @app.post("/api/brochures/{brochure_id}/duplicate")
 def duplicate_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
     b = org_get_brochure(db, brochure_id, user)
+    _require_brochure_no_blocking_conflicts(db, b, user)
     copy = models.Brochure(org_id=user.org_id, property_id=b.property_id, profile_id=b.profile_id,
                            template_id=brochure_mod.resolve_template_id(b.template_id), layout=b.layout, language=b.language,
                            title=(b.title or "Brochure") + " (copy)",
                            settings=json.loads(json.dumps(b.settings or {})))
     db.add(copy); db.flush(); add_revision(db, copy, "duplicated"); db.commit()
-    return brochure_json(copy)
+    return brochure_json(copy, db)
 
 @app.post("/api/brochures/{brochure_id}/finalize")
 def finalize_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
     b = org_get_brochure(db, brochure_id, user)
+    _require_brochure_no_blocking_conflicts(db, b, user)
     b.status = "final"; add_revision(db, b, "finalized"); db.commit()
-    return brochure_json(b)
+    return brochure_json(b, db)
 
 @app.post("/api/brochures/{brochure_id}/regenerate-profile")
 def regenerate_profile(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
@@ -2761,7 +3297,7 @@ def regenerate_profile(brochure_id: str, db: Session = Depends(get_db), user=Dep
     st = dict(b.settings or {}); st["profile_snapshot"] = profile_snapshot(prof)
     b.settings = st; b.rendered = {}
     add_revision(db, b, "regenerated with updated profile")
-    db.commit(); return brochure_json(b)
+    db.commit(); return brochure_json(b, db)
 
 def build_brochure_html(db, user, b):
     prop = org_get(db, models.Property, b.property_id, user, "Property")
@@ -2776,22 +3312,37 @@ def build_brochure_html(db, user, b):
     _enh = (b.settings or {}).get("enhance")
     enhance_on = wm.enhance_settings(db, user.org_id)["enabled"] \
         if _enh is None else bool(_enh)
-    files = []
+    files, caps = [], []
     for im in imgs:
         # Accepted replacement / cleaned copy wins; flagged /
         # kept_original / unprocessed images render the original.
         # The enhanced copy is used when enhancement is on.
-        p = abs_path(wm.brochure_image_rel_path(db, im, enhance_on),
-                     user.org_id)
-        if p.exists(): files.append(p)
+        # Caption travels with its file: filtering the two lists by
+        # different paths shifted captions onto the wrong photos.
+        try:
+            p = abs_path(wm.brochure_image_rel_path(db, im, enhance_on),
+                         user.org_id)
+        except Exception:
+            continue
+        if p.exists():
+            files.append(p); caps.append(im.caption or "")
     _lp = profile.get("logo_path") if isinstance(profile, dict) else getattr(profile, "logo_path", None)
-    logo = abs_path(_lp, user.org_id) if _lp else None
-    caps = [im.caption or "" for im in imgs if abs_path(wm.base_rel_path(im), user.org_id).exists()]
+    logo = None
+    if _lp:
+        try:
+            logo = abs_path(_lp, user.org_id)
+            if not logo.exists():
+                logo = None
+        except Exception:
+            # Snapshot logo from another org (restore) or a stale path:
+            # render without a logo instead of failing the brochure.
+            logo = None
     return brochure_mod.build_html(b, prop, profile, files, logo, captions=caps)
 
 @app.post("/api/brochures/{brochure_id}/preview")
 def preview_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depends(current_user)):
     b = org_get_brochure(db, brochure_id, user)
+    _require_brochure_no_blocking_conflicts(db, b, user)
     html_text = build_brochure_html(db, user, b)
     out_dir = org_dir(user.org_id) / "brochures" / b.id
     try:
@@ -2804,6 +3355,7 @@ def preview_brochure(brochure_id: str, db: Session = Depends(get_db), user=Depen
     tok = security.sign_file_token(b.id, user.org_id)
     return {"pages": [{"image_url": f"/api/brochures/{b.id}/preview/{i+1}?token={tok}"}
                       for i in range(len(files))],
+            "photo_warnings": _photo_warnings(db, b.property_id),
             "html_url": f"/api/brochures/{b.id}/html?token={tok}"}
 
 def _brochure_file_access(brochure_id, request, db):
@@ -2833,17 +3385,20 @@ def brochure_html_ep(brochure_id: str, request: Request, db: Session = Depends(g
 @app.post("/api/brochures/{brochure_id}/render")
 def render_brochure(brochure_id: str, body: RenderIn, db: Session = Depends(get_db), user=Depends(current_user)):
     b = org_get_brochure(db, brochure_id, user)
+    _require_brochure_no_blocking_conflicts(db, b, user)
     if body.format not in ("pdf", "png", "jpg"):
         err(400, "Format must be pdf, png or jpg.", "bad_format", "Choose PDF for print, PNG/JPG for sharing.")
     job = models.Job(org_id=user.org_id, user_id=user.id, kind="render", brochure_id=b.id,
                      payload={"format": body.format}, message="Queued")
     db.add(job); db.commit()
-    return {"job_id": job.id}
+    return {"job_id": job.id,
+            "photo_warnings": _photo_warnings(db, b.property_id)}
 
 @app.get("/api/brochures/{brochure_id}/download")
 def download_brochure(brochure_id: str, format: str = "pdf",
                       db: Session = Depends(get_db), user=Depends(current_user)):
     b = org_get_brochure(db, brochure_id, user)
+    _require_brochure_no_blocking_conflicts(db, b, user)
     if format not in ("pdf", "png", "jpg", "preview"):
         err(400, "Format must be pdf, png or jpg.", "bad_format", "Choose PDF for print, PNG/JPG for sharing.")
     rendered = b.rendered or {}
@@ -2858,7 +3413,8 @@ def download_brochure(brochure_id: str, format: str = "pdf",
     safe_title = re.sub(r"[^A-Za-z0-9 _-]", "", b.title or "brochure").strip() or "brochure"
     if len(paths) == 1:
         media = {"pdf": "application/pdf", "png": "image/png", "jpg": "image/jpeg", "preview": "image/png"}[format]
-        return FileResponse(paths[0], media_type=media, filename=f"{safe_title}.{format}")
+        _ext = "png" if format == "preview" else format
+        return FileResponse(paths[0], media_type=media, filename=f"{safe_title}.{_ext}")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for p in paths: z.write(p, p.name)
@@ -2885,7 +3441,7 @@ def restore_revision(brochure_id: str, rev: int, db: Session = Depends(get_db), 
     b.settings = snap.get("settings") or {}
     b.rendered = {}
     add_revision(db, b, f"restored rev {rev}"); db.commit()
-    return brochure_json(b)
+    return brochure_json(b, db)
 
 # ---------- backup / export / restore ----------
 def build_export_zip(db, org_id) -> bytes:
@@ -2913,7 +3469,24 @@ def build_export_zip(db, org_id) -> bytes:
                         "auto_clean": i.auto_clean, "clean_status": i.clean_status,
                         "clean_confidence": i.clean_confidence, "clean_method": i.clean_method,
                         "cleaned_path": i.cleaned_path, "cleaned_thumb_path": i.cleaned_thumb_path,
-                        "clean_coverage": i.clean_coverage, "clean_regions": i.clean_regions}
+                        "clean_coverage": i.clean_coverage, "clean_regions": i.clean_regions,
+                        "rights_confirmed_at": i.rights_confirmed_at.isoformat()
+                            if i.rights_confirmed_at else None,
+                        "wm_status": i.wm_status, "wm_class": i.wm_class,
+                        "wm_confidence": i.wm_confidence, "wm_evidence": i.wm_evidence,
+                        "wm_user_set": i.wm_user_set,
+                        "replacement_status": i.replacement_status,
+                        "replacement_path": i.replacement_path,
+                        "replacement_thumb_path": i.replacement_thumb_path,
+                        "replacement_confidence": i.replacement_confidence,
+                        "replacement_source": i.replacement_source,
+                        "enhanced_path": i.enhanced_path,
+                        "enhanced_thumb_path": i.enhanced_thumb_path,
+                        "enhance_applied": i.enhance_applied,
+                        "enhance_base": i.enhance_base,
+                        "enhance_override": i.enhance_override,
+                        "clean_error": i.clean_error,
+                        "clean_error_code": i.clean_error_code}
                        for i in rows(models.PropertyImage)],
             "brochures": [{"id": b.id, "property_id": b.property_id, "profile_id": b.profile_id,
                            "template_id": b.template_id, "layout": b.layout, "language": b.language,
@@ -2974,6 +3547,26 @@ async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db)
         for _row in (payload.get("profiles") or []) + (payload.get("properties") or []):
             if not isinstance(_row, dict) or not _row.get("id"):
                 raise ValueError("bad payload")
+        # Images/brochures rows and nested containers too: a malformed
+        # backup must be a clean 400, not a 500 halfway through import.
+        for _row in (payload.get("images") or []) + (payload.get("brochures") or []):
+            if not isinstance(_row, dict):
+                raise ValueError("bad payload")
+        for _row in payload.get("properties") or []:
+            for _k in ("fields", "previous_branding", "extraction"):
+                if _row.get(_k) is not None and not isinstance(_row[_k], dict):
+                    raise ValueError("bad payload")
+            for _k in ("features", "amenities", "nearby", "extra_specs",
+                       "warnings", "conflicts"):
+                if _row.get(_k) is not None and not isinstance(_row[_k], list):
+                    raise ValueError("bad payload")
+        for _row in payload.get("brochures") or []:
+            if _row.get("settings") is not None \
+                    and not isinstance(_row["settings"], dict):
+                raise ValueError("bad payload")
+        if payload.get("settings") is not None \
+                and not isinstance(payload["settings"], dict):
+            raise ValueError("bad payload")
     except ApiError:
         raise
     except Exception:
@@ -3005,32 +3598,49 @@ async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db)
         # old: orgs/<oldorg>/rest...
         inside = str(Path(*parts[2:])) if len(parts) > 2 and parts[0] == "orgs" else old_path
         return file_map.get(inside)
+    def _s(v, cap=2000):
+        return str(v)[:cap] if isinstance(v, (str, int, float)) else ""
+    def _i(v):
+        try: return int(v)
+        except (TypeError, ValueError): return 0
+    def _f(v):
+        try: return float(v)
+        except (TypeError, ValueError): return 0.0
     id_map = {}
+    imported = {"properties": 0, "brochures": 0, "images": 0, "profiles": 0}
     for p in payload.get("profiles", []):
-        row = models.CompanyProfile(org_id=user.org_id, name=p.get("name",""), tagline=p.get("tagline",""),
-            phones=p.get("phones") or [], whatsapp=p.get("whatsapp",""), email=p.get("email",""),
-            address=p.get("address",""), website=p.get("website",""), social=p.get("social") or {},
-            colors=p.get("colors") or {}, font=p.get("font",""), footer=p.get("footer",""),
-            language=p.get("language","en"), default_template=brochure_mod.normalize_template_id(p.get("default_template")) or brochure_mod.DEFAULT_TEMPLATE_ID,
+        row = models.CompanyProfile(org_id=user.org_id, name=_s(p.get("name"), 200),
+            tagline=_s(p.get("tagline"), 300),
+            phones=[_s(x, 50) for x in p["phones"]][:20] if isinstance(p.get("phones"), list) else [],
+            whatsapp=_s(p.get("whatsapp"), 50), email=_s(p.get("email"), 320),
+            address=_s(p.get("address")), website=_s(p.get("website"), 500),
+            social=p["social"] if isinstance(p.get("social"), dict) else {},
+            colors=p["colors"] if isinstance(p.get("colors"), dict) else {},
+            font=_s(p.get("font"), 100), footer=_s(p.get("footer")),
+            language=p.get("language") if p.get("language") in ("en", "ur") else "en", default_template=brochure_mod.normalize_template_id(p.get("default_template")) or brochure_mod.DEFAULT_TEMPLATE_ID,
             logo_path=remap(p.get("logo_path")))
         db.add(row); db.flush(); id_map[p["id"]] = row.id
+        imported["profiles"] += 1
     for p in payload.get("properties", []):
-        row = models.Property(org_id=user.org_id, source_url=p.get("source_url"), status=p.get("status","review"),
+        row = models.Property(org_id=user.org_id,
+            source_url=_s(p.get("source_url"), 2048) or None,
+            status=p.get("status") if p.get("status") in ("review", "ready") else "review",
             fields=p.get("fields") or {}, features=p.get("features") or [], amenities=p.get("amenities") or [],
             nearby=p.get("nearby") or [], previous_branding=p.get("previous_branding") or {},
             warnings=p.get("warnings") or [], conflicts=p.get("conflicts") or [],
-            completeness=p.get("completeness") or 0,
+            completeness=min(1.0, max(0.0, _f(p.get("completeness")))),
             extra_specs=p.get("extra_specs") or [], extraction=p.get("extraction") or {})
         db.add(row); db.flush(); id_map[p["id"]] = row.id
+        imported["properties"] += 1
     for i in payload.get("images", []):
         if i.get("property_id") not in id_map: continue
         fp = remap(i.get("file_path"))
         if not fp: continue
         db.add(models.PropertyImage(org_id=user.org_id, property_id=id_map[i["property_id"]],
             file_path=fp, original_path=remap(i.get("original_path")), thumb_path=remap(i.get("thumb_path")),
-            width=i.get("width") or 0, height=i.get("height") or 0, bytes=i.get("bytes") or 0,
-            caption=i.get("caption") or "", included=i.get("included", True),
-            is_main=i.get("is_main", False), sort_order=i.get("sort_order") or 0,
+            width=_i(i.get("width")), height=_i(i.get("height")), bytes=_i(i.get("bytes")),
+            caption=_s(i.get("caption"), 500), included=bool(i.get("included", True)),
+            is_main=bool(i.get("is_main", False)), sort_order=_i(i.get("sort_order")),
             warnings=i.get("warnings") or [], phash=i.get("phash") or "", source=i.get("source") or "upload",
             source_url=i.get("source_url"), source_site=i.get("source_site") or "",
             content_hash=i.get("content_hash") or "",
@@ -3041,24 +3651,71 @@ async def restore_ep(file: UploadFile = File(...), db: Session = Depends(get_db)
             clean_method=i.get("clean_method") or "",
             cleaned_path=remap(i.get("cleaned_path")),
             cleaned_thumb_path=remap(i.get("cleaned_thumb_path")),
-            clean_coverage=i.get("clean_coverage") or 0.0,
-            clean_regions=i.get("clean_regions") or []))
+            clean_coverage=_f(i.get("clean_coverage")),
+            clean_regions=i.get("clean_regions") if isinstance(i.get("clean_regions"), list) else [],
+            rights_confirmed_at=_parse_dt(i.get("rights_confirmed_at")),
+            rights_confirmed_by=(user.id if i.get("rights_confirmed_at") else None),
+            wm_status=_s(i.get("wm_status"), 20), wm_class=_s(i.get("wm_class"), 20),
+            wm_confidence=_f(i.get("wm_confidence")),
+            wm_evidence=i.get("wm_evidence") if isinstance(i.get("wm_evidence"), dict) else {},
+            wm_user_set=bool(i.get("wm_user_set")),
+            replacement_status=_s(i.get("replacement_status"), 20),
+            replacement_path=remap(i.get("replacement_path")),
+            replacement_thumb_path=remap(i.get("replacement_thumb_path")),
+            replacement_confidence=_f(i.get("replacement_confidence")),
+            replacement_source=_s(i.get("replacement_source"), 80),
+            enhanced_path=remap(i.get("enhanced_path")),
+            enhanced_thumb_path=remap(i.get("enhanced_thumb_path")),
+            enhance_applied=i.get("enhance_applied") if isinstance(i.get("enhance_applied"), list) else [],
+            enhance_base=remap(i.get("enhance_base")) or "",
+            enhance_override=i.get("enhance_override")
+                if isinstance(i.get("enhance_override"), bool) else None,
+            clean_error=_s(i.get("clean_error"), 2000),
+            clean_error_code=_s(i.get("clean_error_code"), 40)))
+        imported["images"] += 1
     for b in payload.get("brochures", []):
         if b.get("property_id") not in id_map: continue
+        _settings = dict(b.get("settings") or {})
+        _snap = _settings.get("profile_snapshot")
+        if isinstance(_snap, dict):
+            # Snapshot logo/id pointed at the source org: remap to the
+            # restored copies or drop the logo, never keep a path into
+            # another org (it 403'd the whole brochure render).
+            _snap = dict(_snap)
+            _snap["logo_path"] = remap(_snap.get("logo_path"))
+            if _snap.get("id") in id_map:
+                _snap["id"] = id_map[_snap["id"]]
+            _settings["profile_snapshot"] = _snap
         row = models.Brochure(org_id=user.org_id, property_id=id_map[b["property_id"]],
             profile_id=id_map.get(b.get("profile_id")), template_id=brochure_mod.normalize_template_id(b.get("template_id")) or brochure_mod.DEFAULT_TEMPLATE_ID,
-            layout=b.get("layout","a4"), language=b.get("language","en"), status=b.get("status","draft"),
-            title=b.get("title",""), settings=b.get("settings") or {})
+            layout=b.get("layout") if b.get("layout") in ("a4", "digital") else "a4",
+            language=b.get("language") if b.get("language") in ("en", "ur") else "en",
+            status=b.get("status") if b.get("status") in ("draft", "final") else "draft",
+            title=_s(b.get("title"), 500), settings=_settings)
         db.add(row); db.flush(); add_revision(db, row, "restored")
-    audit(db, user, "restore", f"properties={len(payload.get('properties', []))}")
+        imported["brochures"] += 1
+    # Exported settings were silently dropped on restore; apply them
+    # through the same allow-list as PUT /api/settings (file paths in
+    # old-logo/taught-marks records can never be set this way).
+    if isinstance(payload.get("settings"), dict) and payload["settings"]:
+        try:
+            _apply_settings(db, user, payload["settings"])
+        except ApiError:
+            pass  # a bad settings value must not sink the whole restore
+    audit(db, user, "restore", f"properties={imported['properties']}")
     db.commit()
     return {"message": "Restore complete (imported as new copies).",
-            "properties": len(payload.get("properties", [])),
-            "brochures": len(payload.get("brochures", []))}
+            "properties": imported["properties"],
+            "brochures": imported["brochures"],
+            "images": imported["images"],
+            "profiles": imported["profiles"]}
 
 # ---------- AI / bookmarklet ----------
 @app.post("/api/ai/polish")
 def ai_polish(body: AiPolishIn, db: Session = Depends(get_db), user=Depends(current_user)):
+    # Each call can occupy a worker for up to 120 s at the provider;
+    # bound how often one account can start them.
+    _rate_limit(f"ai-polish:{user.org_id}:{user.id}", 20)
     prop = org_get(db, models.Property, body.property_id, user, "Property")
     settings = get_settings(db, user.org_id)[1]
     ai_cfg = settings.get("ai") or {}
@@ -3151,8 +3808,26 @@ def _run_job(db, job):
                 db.refresh(job)
                 return bool(job.cancel_requested)
 
-            prop = save_extracted(db, user, result, job.payload["url"], method="url",
-                                  cancel_check=_cancelled)
+            _pre_ids = {r.id for r in db.scalars(select(models.Property).where(
+                models.Property.org_id == user.org_id,
+                models.Property.source_url == job.payload["url"])).all()}
+            try:
+                prop = save_extracted(db, user, result, job.payload["url"],
+                                      method="url", cancel_check=_cancelled)
+            except InterruptedError:
+                # Cancel during photo download: the property row was
+                # already committed. Remove the partial property so a
+                # cancelled job leaves nothing half-saved behind.
+                db.rollback()
+                for _p in db.scalars(select(models.Property).where(
+                        models.Property.org_id == user.org_id,
+                        models.Property.source_url == job.payload["url"])).all():
+                    if _p.id not in _pre_ids:
+                        shutil.rmtree(org_dir(user.org_id) / "images" / _p.id,
+                                      ignore_errors=True)
+                        db.delete(_p)
+                db.commit()
+                raise
             job.property_id = prop.id
             job.result = {"property_id": prop.id,
                           "extraction": property_json(db, prop)["extraction"]}
@@ -3166,6 +3841,9 @@ def _run_job(db, job):
             wm.run_clean_job(db, job,
                              progress=lambda pct, msg: progress(int(pct * 100), msg),
                              threshold=threshold)
+            db.refresh(job)
+            if job.cancel_requested and job.status == "done":
+                job.status = "cancelled"; job.message = "Cancelled"
             audit(db, user, "image_clean",
                   f"image={(job.payload or {}).get('image_id')} status={job.status}")
             db.commit()
@@ -3173,12 +3851,31 @@ def _run_job(db, job):
         elif job.kind == "ai_setup":
             wm.run_ai_setup_job(db, job,
                                 progress=lambda pct, msg: progress(int(pct * 100), msg))
+            db.refresh(job)
+            if job.cancel_requested and job.status == "done":
+                job.status = "cancelled"; job.message = "Cancelled"
             audit(db, user, "watermark_ai_setup_done", job.status)
             db.commit()
             return
         elif job.kind == "render":
             progress(20, "Building brochure…")
             b = org_get_brochure(db, job.brochure_id, user)
+            # A conflict may have appeared after the job was queued:
+            # never render a PDF from unresolved conflicting details.
+            _prop = db.get(models.Property, b.property_id)
+            if _prop is not None and _blocking_conflicts(_prop):
+                _fields = ", ".join(sorted({
+                    str(c.get("field") or "value")
+                    for c in _blocking_conflicts(_prop)}))
+                job.status = "failed"
+                job.error = (f"Some details still conflict ({_fields}) — "
+                             "open Check details and pick the correct "
+                             "value before making the brochure or PDF.")
+                job.fix = ("Open Check details, pick the correct value "
+                           "for each highlighted field, then try again.")
+                job.message = "Blocked by conflicting details"
+                db.commit()
+                return
             html_text = build_brochure_html(db, user, b)
             progress(50, "Rendering pages…")
             fmt = job.payload.get("format", "pdf")
@@ -3272,6 +3969,14 @@ def startup():
     if not _runner_started and os.environ.get("BROCHURE_DISABLE_JOBS") != "1":
         _runner_started = True
         threading.Thread(target=_runner_loop, daemon=True, name="job-runner").start()
+    # Pay Chromium cold-start at app start, not on the first PDF.
+    # Best-effort background thread; never blocks or breaks startup.
+    if os.environ.get("BROCHURE_DISABLE_WARMUP") != "1":
+        try:
+            from .browser import warm_up_chromium
+            warm_up_chromium()
+        except Exception:
+            pass
 
 from contextlib import asynccontextmanager as _acm
 @_acm

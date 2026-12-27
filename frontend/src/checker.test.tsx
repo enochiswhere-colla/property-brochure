@@ -88,7 +88,7 @@ describe('checker UI', () => {
     expect(screen.getByText(/Total photos/)).toBeTruthy();
     expect(screen.getByText(/Replacement needed/)).toBeTruthy();
     expect(screen.getByRole('progressbar')).toBeTruthy();
-    fireEvent.click(screen.getByRole('tab', {name: /Manual review/}));
+    fireEvent.click(screen.getByRole('button', {name: /Manual review/}));
     expect(onFilter).toHaveBeenCalledWith('manual_review');
   });
   it('enhancement toggle fires and shows a before/after preview', async () => {
@@ -144,12 +144,13 @@ describe('replace original flow', () => {
     await waitFor(() => expect(screen.getByText(/does not look like the same photo/)).toBeTruthy());
     expect(onChange).not.toHaveBeenCalled();
   });
-  it('is honest when the server has no replace endpoint yet', async () => {
+  it('hides itself when the server has no replace endpoint (no dead panel)', async () => {
     apiMock.mockRejectedValue(Object.assign(new Error('nf'), {status: 404}));
     const img = {...flaggedImg, replacement: {available: true, candidate_id: 'c9'}};
-    render(<ReplaceOriginalPanel img={img} lang="en" onImageChange={() => {}} />);
+    const {container} = render(<ReplaceOriginalPanel img={img} lang="en" onImageChange={() => {}} />);
     fireEvent.click(screen.getByText('Use suggested original'));
-    await waitFor(() => expect(screen.getByText(/not available on this server yet/)).toBeTruthy());
+    await waitFor(() => expect(container.querySelector('[data-testid="replace-panel"]')).toBeNull());
+    expect(screen.queryByText(/not available on this server/)).toBeNull();
   });
   it('hides itself for photos that need no replacement', () => {
     const {container} = render(<ReplaceOriginalPanel img={cleanImg} lang="en" onImageChange={() => {}} />);
@@ -165,12 +166,13 @@ describe('teach this logo', () => {
     await waitFor(() => expect(screen.getByText(/Logo saved as one to remove/)).toBeTruthy());
     expect(apiMock.mock.calls[0][0]).toBe('/watermark/old-logo/extract');
   });
-  it('keep-teaching falls back to an honest on-device mark', async () => {
-    apiMock.mockResolvedValue({...flaggedImg}); // server stores nothing yet
+  it('keep-teaching marks locally and says so if the server cannot store it', async () => {
+    apiMock.mockResolvedValue({...flaggedImg}); // server stores nothing
     const onChange = vi.fn();
-    render(<TeachLogoPanel img={flaggedImg} onImageChange={onChange} />);
+    const {container} = render(<TeachLogoPanel img={flaggedImg} onImageChange={onChange} />);
     fireEvent.click(screen.getByText(/my own branding/));
-    await waitFor(() => expect(screen.getByText(/on this device/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Saved on this device/)).toBeTruthy());
     expect(onChange.mock.calls[0][0].wm_class).toBe('own_branding');
+    expect(screen.queryByText(/not available/)).toBeNull();
   });
 });

@@ -128,18 +128,49 @@ def normalize_url_syntax(url: str) -> str:
         raise SSRFError("The link has an invalid port number.")
     if port is not None and port not in (80, 443):
         raise SSRFError("Links with non-standard ports are not accepted.")
-    if host in ("localhost",) or host.endswith((".local", ".internal")) or "." not in host:
+    if "%" in host:
         raise SSRFError("Links to local/private addresses are not allowed.")
+    # IP literals first: a public IPv6 host has no dot, so the
+    # single-label check below must not reject it as "local" (it did:
+    # every IPv6 link was refused), and its netloc needs brackets.
     try:
         ip = ipaddress.ip_address(host)
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified
-                or ip in ipaddress.ip_network("100.64.0.0/10")):
-            raise SSRFError("Links to private/local network addresses are not allowed.")
     except ValueError:
-        pass  # not an IP literal; DNS check happens in validate_url
+        ip = None
+    if ip is not None:
+        if _ip_is_nonpublic(ip):
+            raise SSRFError("Links to private/local network addresses are not allowed.")
+        netloc_host = f"[{host}]" if ip.version == 6 else host
+        netloc = netloc_host if port is None else f"{netloc_host}:{port}"
+        return urlunparse((p.scheme, netloc, p.path or "/", p.params, p.query, ""))
+    # Non-canonical numeric hosts (127.1, 0177.0.0.1, 0x7f.0.0.1) are
+    # inet_aton spellings of IP addresses, not DNS names: resolvers and
+    # browsers read them as IPs, so a syntax-only check must not wave
+    # them through as public hostnames.
+    labels = host.split(".")
+    if all(re.fullmatch(r"0x[0-9a-f]+|\d+", lab) for lab in labels):
+        raise SSRFError("Links to private/local network addresses are not allowed.")
+    if host in ("localhost",) or host.endswith((".local", ".internal")) or "." not in host:
+        raise SSRFError("Links to local/private addresses are not allowed.")
     netloc = host if port is None else f"{host}:{port}"
     return urlunparse((p.scheme, netloc, p.path or "/", p.params, p.query, ""))
+
+
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _ip_is_nonpublic(ip) -> bool:
+    if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+            or ip.is_reserved or ip.is_unspecified):
+        return True
+    if ip.version == 6:
+        # ::ffff:127.0.0.1 and friends embed an IPv4 address.
+        mapped = ip.ipv4_mapped or ip.sixtofour
+        if mapped is not None:
+            return _ip_is_nonpublic(mapped)
+        return False
+    # `in` across address families raises TypeError; CGNAT is IPv4-only.
+    return ip in _CGNAT
 
 
 def validate_source_url(url):
@@ -171,10 +202,8 @@ def validate_url(url: str) -> str:
         raise SSRFError(f"Could not resolve host '{host}'.")
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-                or ip.is_reserved or ip.is_unspecified
-                or ip in ipaddress.ip_network("100.64.0.0/10")
-                or str(ip) in ("169.254.169.254", "100.100.100.200")):
+        if _ip_is_nonpublic(ip) \
+                or str(ip) in ("169.254.169.254", "100.100.100.200"):
             raise SSRFError("Links to private/local network addresses are not allowed.")
     return u
 
@@ -190,6 +219,8 @@ def _host_is_public(url: str) -> bool:
         validate_url(url); ok = True
     except Exception:
         ok = False
+    if len(_host_public_cache) > 500:
+        _host_public_cache.clear()
     _host_public_cache[host] = (now, ok)
     return ok
 
@@ -200,6 +231,10 @@ def _rate_limit(host: str, min_interval: float | None = None):
         with _rate_lock:
             wait = interval - (time.time() - _last_fetch.get(host, 0))
             if wait <= 0:
+                if len(_last_fetch) > 500:
+                    cutoff = time.time() - 3600
+                    for h in [h for h, t in _last_fetch.items() if t < cutoff]:
+                        _last_fetch.pop(h, None)
                 _last_fetch[host] = time.time()
                 return
         time.sleep(min(wait, 10))  # sleep outside the lock
@@ -231,7 +266,7 @@ def _robots(url: str):
     """(allowed, crawl_delay). Cached 1h per host, follows <=3 redirects
     with SSRF re-validation, product-token matching."""
     p = urlparse(url)
-    host = p.hostname or ""
+    host = f"{p.scheme}://{p.netloc}".lower()
     now = time.time()
     cached = _robots_cache.get(host)
     if cached and now - cached[0] < 3600:
@@ -265,6 +300,8 @@ def _robots(url: str):
         raise
     except Exception:
         rp, delay = None, None  # unreachable robots.txt: proceed cautiously, still rate-limited
+    if len(_robots_cache) > 500:
+        _robots_cache.clear()
     _robots_cache[host] = (now, rp, delay)
     return (True if rp is None else rp.can_fetch("PropertyBrochure", url)), delay
 
@@ -488,7 +525,26 @@ _COLLECT_JS = r"""
 () => {
   const imgs = new Set();
   const add = u => { if (u && /^https?:\/\//.test(u)) imgs.add(u); };
+  // Other listings' cards, maps, icons, avatars and ads are not this
+  // listing's photos; tiny rendered images (<200px either side, when
+  // the browser knows the natural size) are icons/thumbnails of junk.
+  const junkCtx = /similar|related|recommend|other[-_ ]?(listing|propert)|you[-_ ]?may[-_ ]?also|map|logo|icon|avatar|sprite|sponsored|advertisement|agent|seller|profile|breadcrumb|social|share/i;
+  const junkEl = el => {
+    const hasLarge = el.getAttribute && ['data-large','data-full','data-zoom','data-original']
+      .some(a => el.getAttribute(a));
+    if (!hasLarge && el.naturalWidth && el.naturalHeight &&
+        (el.naturalWidth < 200 || el.naturalHeight < 200)) return true;
+    let node = el;
+    for (let i = 0; node && i < 7; i++, node = node.parentElement) {
+      const ident = ((node.id || '') + ' ' + (node.className || '') + ' ' +
+                     (node.getAttribute && node.getAttribute('aria-label') || ''));
+      if (junkCtx.test(ident)) return true;
+      if (node.tagName === 'NAV' || node.tagName === 'FOOTER') return true;
+    }
+    return junkCtx.test(el.alt || '');
+  };
   document.querySelectorAll('img, source').forEach(el => {
+    if (junkEl(el)) return;
     add(el.currentSrc); add(el.src);
     for (const a of ['data-src','data-large','data-full','data-zoom','data-original','data-lazy-src','data-bg'])
       add(el.getAttribute && el.getAttribute(a));
@@ -734,6 +790,12 @@ def merge_results(base: dict, extra: dict) -> dict:
             if v not in cand.setdefault(k, []):
                 cand[k].append(v)
     out["_candidates"] = cand
+    cand_prio = {k: list(v) for k, v in (base.get("_candidate_priorities") or {}).items()}
+    for k, vals in (extra.get("_candidate_priorities") or {}).items():
+        for entry in vals:
+            if entry not in cand_prio.setdefault(k, []):
+                cand_prio[k].append(entry)
+    out["_candidate_priorities"] = cand_prio
     for key in ("features", "amenities", "nearby"):
         merged = list(base.get(key) or [])
         for item in extra.get(key) or []:
@@ -810,6 +872,103 @@ def error_metadata(url="", method="url", status="failed", error_code="failed",
                                error_message=error_message, block_type=block_type)
 
 
+def _conflict_candidates(result) -> dict:
+    """Candidates that may legitimately create a conflict.
+
+    A value read from the visible listing header (price/spec chips,
+    priority 98) or a labelled details row (90) is not made "ambiguous"
+    by a clearly lower-priority source disagreeing — structured data
+    for a similar listing (86 and below), the free-text scan (50) or
+    the URL (45). Only candidates within 9 priority points of the
+    strongest source for that field are compared, so a labelled row
+    vs structured data (90 vs 86) still conflicts honestly, while a
+    header value vs similar-listing structured data does not.
+    Area-unit differences (5 Marla vs 1,361 sq ft) are the same area
+    stated two ways, never a conflict by themselves."""
+    cand = result.get("_candidates") or {}
+    prios = result.get("_candidate_priorities") or {}
+    if not prios:
+        out = {k: list(v) for k, v in cand.items()}
+    else:
+        out = {}
+        for name, vals in cand.items():
+            entries = prios.get(name) or []
+            if not entries:
+                out[name] = list(vals)
+                continue
+            strongest = max(p for _v, p in entries)
+            out[name] = [v for v, p in entries if p >= strongest - 9]
+    if out.get("area_value_sqft"):
+        # The sq-ft comparison already covers real area disagreement;
+        # marla-vs-sqft wording alone must not flag the field.
+        out.pop("area_unit", None)
+    return out
+
+
+def _reconcile_per_floor_parts(result):
+    """Per-floor room counts are parts of the total, never the total.
+
+    "Ground Floor: 2 Bedrooms, 2 Bathrooms" + "First Floor: 3
+    Bedrooms, 4 Bathrooms" with a details table / structured total
+    of 5 beds / 6 baths used to save 2/2: the per-floor chips are
+    read as header chips (priority 98) and beat the details row
+    (90) and structured data (86), and the parts then "conflicted"
+    with the total. Here, once every source has been read, part
+    values are removed from the candidates and the field is the
+    strongest stated total (details/structured/header) when one
+    exists, otherwise the parts' sum. A stated total that disagrees
+    with the parts' sum stays a real conflict for Check details."""
+    parts_map = rule_parser.per_floor_room_parts(result.get("raw_text") or "")
+    if not parts_map:
+        return
+    fields = result.setdefault("fields", {})
+    cand = result.setdefault("_candidates", {})
+    cand_prio = result.setdefault("_candidate_priorities", {})
+    prios = result.setdefault("_priorities", {})
+
+    def _as_int(v):
+        try:
+            return int(float(v))
+        except (TypeError, ValueError):
+            return None
+
+    for name, parts in parts_map.items():
+        if len(parts) < 2:
+            continue
+        total = sum(parts)
+        if not 0 < total <= rule_parser.ROOM_RANGES[name]:
+            continue
+        entries = list(cand_prio.get(name) or
+                       [(v, 50) for v in cand.get(name) or []])
+        strong = [(v, p) for v, p in entries
+                  if _as_int(v) is not None and _as_int(v) not in parts
+                  and p >= 82]
+        if strong:
+            chosen_v, chosen_p = max(strong, key=lambda e: e[1])
+            chosen = _as_int(chosen_v)
+        else:
+            chosen = total
+            chosen_p = max([p for v, p in entries if _as_int(v) == total]
+                           + [90])
+        retained = [(v, p) for v, p in entries if _as_int(v) not in parts]
+        if not any(_as_int(v) == total and p >= 82 for v, p in retained):
+            # The parts' sum is a real candidate: it agrees with the
+            # stated total (no conflict) or disagrees (honest
+            # conflict for the user to pick, never silently dropped).
+            retained.append((total, 86 if strong else chosen_p))
+        cand[name] = [v for v, _p in retained]
+        cand_prio[name] = retained
+        current = fields.get(name) or {}
+        if _as_int(current.get("value")) != chosen:
+            fields[name] = field(
+                chosen, current.get("source") or "dom",
+                current.get("source_ref") or result.get("source_url") or "",
+                0.9, original_text=(
+                    f"per-floor total {'+'.join(str(p) for p in parts)}"
+                    if chosen == total else str(chosen)))
+            prios[name] = chosen_p
+
+
 def _finalize(result, method, source_url=""):
     """Recompute conflicts/completeness/metadata after any adapter merge."""
     fields = result.get("fields") or {}
@@ -823,13 +982,21 @@ def _finalize(result, method, source_url=""):
             fields.pop("latitude", None); fields.pop("longitude", None)
             for k in ("latitude", "longitude"):
                 (result.get("_candidates") or {}).pop(k, None)
+                (result.get("_candidate_priorities") or {}).pop(k, None)
                 (result.get("_priorities") or {}).pop(k, None)
             result.setdefault("warnings", []).append(
                 "The page gave invalid map coordinates, so no map location "
                 "was saved from them.")
-    result["conflicts"] = rule_parser.detect_conflicts(result.get("_candidates") or {})
+    _reconcile_per_floor_parts(result)
+    fields = result.get("fields") or {}
+    result["conflicts"] = rule_parser.detect_conflicts(_conflict_candidates(result))
     result["completeness"] = rule_parser.completeness(fields)
     warnings = list(dict.fromkeys(result.get("warnings") or []))
+    if not result["conflicts"]:
+        # A previous pass may have flagged a conflict that this pass
+        # resolved (e.g. per-floor parts); do not keep warning about it.
+        warnings = [w for w in warnings if not w.startswith(
+            "Some values conflict between sources")]
     if result["conflicts"] and not any("conflict" in w.lower() for w in warnings):
         warnings.append("Some values conflict between sources — please verify the highlighted fields.")
     result["warnings"] = warnings
@@ -844,6 +1011,153 @@ def _finalize(result, method, source_url=""):
 
 # ---------- HTML parsing ----------
 def _soup(html): return BeautifulSoup(html or "", "lxml")
+
+
+def _ident_text(el) -> str:
+    """Element identity (id/class/aria/data-*) as spaced lower-case words,
+    so similarProperties / similar-listings / similar_listings all read
+    as "similar properties" / "similar listings"."""
+    if el is None or not hasattr(el, "get"):
+        return ""
+    parts = [str(el.get(a) or "") for a in
+             ("id", "aria-label", "data-testid", "data-test", "role")]
+    parts += [str(c) for c in (el.get("class") or [])]
+    raw = " ".join(parts)
+    raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", raw)
+    return re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+
+
+# Sections that show OTHER listings. Their prices/beds/photos must never
+# be read as this listing's — on Zameen the similar cards below the
+# description were overwriting the visible header (2.75 Crore / 6 Beds
+# became a similar card's 4.7 Crore / 5 Beds, with false conflicts).
+_SIMILAR_RE = re.compile(
+    r"\bsimilar\b|\brecommended\b|\brecommendations?\b"
+    r"|\brelated\s+(listings?|properties|homes?|houses?|ads?)\b"
+    r"|\b(other|more|nearby|suggested)\s+(listings?|properties|homes?|houses?|ads?)\b"
+    r"|\byou\s+may\s+also\s+like\b|\balso\s+like\b|\bmore\s+like\s+this\b"
+    r"|\b(listings?|properties)\s+by\s+(this|the\s+same|same)\s+(agent|seller|agency)\b"
+    r"|\bsponsored\b|\badvertisements?\b", re.I)
+
+
+def _prune_unrelated_sections(soup):
+    """Remove similar/related/recommended/other-listings (and sponsored)
+    sections before any field, text or photo extraction. The block that
+    contains the listing's own <h1> is never pruned."""
+    for el in list(soup.find_all(["section", "div", "aside", "article", "ul", "ol"])):
+        if getattr(el, "parent", None) is None:
+            continue  # already removed with an ancestor
+        if el.find("h1"):
+            continue
+        if _SIMILAR_RE.search(_ident_text(el)):
+            el.decompose()
+    # Heading-led sections with no telling class/id:
+    # <section><h2>Similar Properties</h2>…cards…</section> or a flat
+    # <h2>Similar Properties</h2> followed by sibling cards.
+    for head in list(soup.find_all(["h2", "h3", "h4"])):
+        if getattr(head, "parent", None) is None:
+            continue
+        heading = re.sub(r"\s+", " ", head.get_text(" ", strip=True)).strip()
+        if not heading or len(heading) > 80 or not _SIMILAR_RE.search(heading):
+            continue
+        # Climb to the section wrapper whose text starts with this
+        # heading (and which holds no other section heading / the h1).
+        container, node = None, head.parent
+        while node is not None and getattr(node, "name", None) not in (
+                None, "[document]", "html", "body", "main"):
+            if node.find("h1"):
+                break
+            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+            if not text.lower().startswith(heading.lower()):
+                break
+            other_h2 = [h for h in node.find_all("h2") if h is not head]
+            if other_h2:
+                break
+            if node.name in ("section", "div", "aside", "article", "ul", "ol"):
+                container = node
+            node = node.parent
+        if container is not None:
+            container.decompose()
+            continue
+        # Flat layout: drop the heading and following siblings up to
+        # the next heading of the same or higher level.
+        level = int(head.name[1])
+        sib = head.next_sibling
+        head.decompose()
+        while sib is not None:
+            nxt = sib.next_sibling
+            if getattr(sib, "name", None) in ("h2", "h3", "h4") \
+                    and int(sib.name[1]) <= level:
+                break
+            if hasattr(sib, "decompose"):
+                sib.decompose()
+            sib = nxt
+    return soup
+
+
+def _listing_id_from_url(url: str):
+    m = re.search(r"(?:iid-|[-_/])(\d{5,})(?:\.html?)?(?:[/?#]|$)",
+                  urlparse(url or "").path)
+    return m.group(1) if m else None
+
+
+_SIMILAR_STRUCT_KEY_RE = re.compile(
+    r"similar|recommend|related(listing|propert|ad|home)"
+    r"|(other|more|suggested|nearby)(listing|propert|home)"
+    r"|youmayalsolike|morelikethis", re.I)
+
+
+def _structured_node_ids(obj) -> list:
+    """Digit ids a structured node claims for itself (id/url/@id…)."""
+    ids = []
+    for k, v in (obj or {}).items():
+        if _norm_key(k) in ("id", "listingid", "propertyid", "adid",
+                            "reference", "sku", "url", "@id") \
+                and isinstance(v, (str, int)):
+            ids += re.findall(r"\d{5,}", str(v))
+    return ids
+
+
+def _strip_similar_structured(obj, main_id=None, depth=0):
+    """Drop similar/related subtrees from JSON-LD / embedded JSON, and
+    listing nodes that identify as a DIFFERENT listing than the page
+    URL (ItemList of similar homes, embedded similarProperties, …).
+    Returns None for a dropped node. A node with no id is kept — the
+    visible header still outranks it and it cannot create a conflict."""
+    if depth > 12:
+        return obj
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            kept = _strip_similar_structured(item, main_id, depth + 1)
+            if kept is not None:
+                out.append(kept)
+        return out
+    if not isinstance(obj, dict):
+        return obj
+    type_val = str(obj.get("@type") or obj.get("type") or "")
+    if "itemlist" in re.sub(r"[^a-z]", "", type_val.lower()):
+        elements = obj.get("itemListElement") or []
+        kept = [e for e in elements
+                if isinstance(e, dict) and main_id
+                and main_id in _structured_node_ids(
+                    e.get("item") if isinstance(e.get("item"), dict) else e)]
+        if not kept:
+            return None  # a list of other listings, not this listing
+        return {**obj, "itemListElement": [
+            _strip_similar_structured(e, main_id, depth + 1) for e in kept]}
+    if main_id and _listing_signals(obj) >= 2:
+        ids = _structured_node_ids(obj)
+        if ids and main_id not in ids:
+            return None
+    out = {}
+    for k, v in obj.items():
+        if _SIMILAR_STRUCT_KEY_RE.search(_norm_key(k)):
+            continue
+        kept = _strip_similar_structured(v, main_id, depth + 1)
+        if kept is not None:
+            out[k] = kept
+    return out
 
 
 def _balanced_json(text, start):
@@ -910,6 +1224,13 @@ def structured_data(html: str, base_url: str) -> dict:
     base_tag = soup.find("base", href=True)
     if base_tag:
         out["base_href"] = urljoin(base_url or "", base_tag["href"])
+    # The page's own canonical / og:url resolves relative photo links
+    # when HTML was pasted/uploaded without a source link.
+    canonical = soup.find("link", rel=lambda v: v and "canonical" in v, href=True)
+    if canonical:
+        out["canonical_url"] = urljoin(base_url or "", canonical["href"])
+    if out["og"].get("og:url"):
+        out["og_url"] = urljoin(base_url or "", out["og"]["og:url"])
     for tag in soup.find_all("script"):
         txt = tag.string or ""
         tag_id = tag.get("id") or ""
@@ -949,6 +1270,13 @@ def structured_data(html: str, base_url: str) -> dict:
                         out["embedded"].append(obj)
                         break
                     brace = unescaped.find("{", brace + 1)
+    # Similar/related structured subtrees (and nodes identifying as a
+    # different listing) are other people's listings — strip them here
+    # so no field or photo candidate is ever read from them.
+    main_id = _listing_id_from_url(base_url or "")
+    for key in ("jsonld", "embedded", "microdata"):
+        stripped = _strip_similar_structured(out.get(key) or [], main_id)
+        out[key] = stripped if isinstance(stripped, list) else []
     return out
 
 
@@ -1192,12 +1520,104 @@ def _image_variant_key(url):
     return (p.netloc.lower(), path, "&".join(sorted(keep)))
 
 
+def _image_url_dims(url):
+    """(width, height) the URL itself declares (0 = unknown per side):
+    96x96 / 1600x1200 tokens, ?w=&h= / ?width=&height= parameters."""
+    w = h = 0
+    m = re.search(r"[-_/](\d{2,5})x(\d{2,5})(?=[-_./?#]|$)", url or "")
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+    for pair in urlparse(url or "").query.split("&"):
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            if v.isdigit() and k.lower() in ("w", "width"):
+                w = int(v)
+            elif v.isdigit() and k.lower() in ("h", "height"):
+                h = int(v)
+    return w, h
+
+
+_JUNK_IMAGE_TOKENS = {"logo", "icon", "icons", "sprite", "avatar", "placeholder",
+                      "favicon", "map", "maps", "staticmap", "sponsored",
+                      "advertisement", "badge", "spinner",
+                      "loading", "blank", "pixel", "tracking"}
+
+
+def _is_junk_image_url(url, width_hint=0) -> bool:
+    """Map/icon/logo/avatar/ad images and known-tiny (<200px either
+    declared side) variants are not listing photos."""
+    p = urlparse(url or "")
+    path = p.path.lower()
+    if path.endswith(".svg"):
+        return True
+    tokens = set(re.split(r"[^a-z0-9]+", path)) - {""}
+    if tokens & _JUNK_IMAGE_TOKENS:
+        return True
+    if re.search(r"(location|static|google|street)[-_/]?map|map[-_/]?(thumb|image|pin|marker)",
+                 path):
+        return True
+    if "banner" in tokens and tokens & {"ad", "ads", "promo", "sponsored"}:
+        return True
+    w, h = _image_url_dims(url)
+    if width_hint:
+        try:
+            w = int(width_hint) or w
+        except Exception:
+            pass
+    if (w and w < 200) or (h and h < 200):
+        return True
+    return False
+
+
+_IMAGE_JUNK_CTX_RE = re.compile(
+    r"\b(similar|related|recommended|recommendations?|map|maps|logo|icon|icons|"
+    r"avatar|sprite|sponsored|advertisements?|agent|seller|profile|breadcrumb|"
+    r"social|share)\b|\b(other|more|suggested)\s+(listings?|properties)\b", re.I)
+_IMAGE_GALLERY_CTX_RE = re.compile(
+    r"\b(gallery|photos?|slider|carousel|thumbnails?|lightbox)\b", re.I)
+
+
+def _image_context_junk(el) -> bool:
+    """True when the <img> sits in a similar-listings / map / agent /
+    logo / ad / nav / footer context, or is labelled as one."""
+    if el is None or not hasattr(el, "get"):
+        return False
+    label = " ".join(str(el.get(a) or "") for a in ("alt", "title", "aria-label"))
+    if re.search(r"\b(logo|icon|avatar|map|profile\s+(photo|picture)|"
+                 r"agent\s+(photo|picture))\b", label, re.I):
+        return True
+    node, depth = el, 0
+    while node is not None and getattr(node, "name", None) not in (None, "[document]") \
+            and depth < 8:
+        if node.name in ("nav", "footer"):
+            return True
+        if _IMAGE_JUNK_CTX_RE.search(_ident_text(node)):
+            return True
+        node, depth = node.parent, depth + 1
+    return False
+
+
+def _image_in_gallery(el) -> bool:
+    node, depth = el, 0
+    while node is not None and getattr(node, "name", None) not in (None, "[document]") \
+            and depth < 8:
+        if _IMAGE_GALLERY_CTX_RE.search(_ident_text(node)):
+            return True
+        node, depth = node.parent, depth + 1
+    return False
+
+
 def _dedupe_image_variants(candidates, limit=30):
     """candidates: [(url, width_hint)] in discovery order. One entry per
-    photo, keeping the largest known variant; order by first appearance."""
+    photo, keeping the largest known variant; order by first appearance.
+    Junk (map/icon/logo/avatar/ad) and known-tiny (<200px) variants are
+    dropped outright — a 96x96 icon is never a listing photo, even when
+    it is the only candidate."""
     groups = {}
     order = []
     for url, hint in candidates:
+        if not url or _is_junk_image_url(url, hint):
+            continue
         key = _image_variant_key(url)
         w = _image_width_hint(url, hint)
         # An unsized original (no WxH token, no width param) is usually the
@@ -1213,11 +1633,10 @@ def _dedupe_image_variants(candidates, limit=30):
         elif rank > groups[key][1]:
             groups[key] = (url, rank, w)
     picked = [groups[k] for k in order]
-    # Drop tiny thumbnails when real photos exist; keep them (with the
-    # pipeline's low-resolution warning) when they are all there is.
-    big = [p for p in picked if p[2] == 0 or p[2] >= 200]
-    if big:
-        picked = big
+    # Known-tiny variants (<200px wide) are icons/thumbnail junk, not
+    # photos — dropped even when they are all there is, so the honest
+    # "no photos found" path runs instead of importing a 96px icon.
+    picked = [p for p in picked if p[2] == 0 or p[2] >= 200]
     return [p[0] for p in picked[:limit]]
 
 
@@ -1230,7 +1649,7 @@ def _looks_like_image_url(url):
 def _images(soup, base_url, limit=30, extra=None):
     candidates, relative_skipped = [], 0
 
-    def add(src, el=None, width_hint=0):
+    def add(src, el=None, width_hint=0, trust_el_dims=True):
         nonlocal relative_skipped
         if not src or not isinstance(src, str):
             return
@@ -1239,23 +1658,32 @@ def _images(soup, base_url, limit=30, extra=None):
         # bytes separately; as URLs they only produce download failures.
         if not src or src.startswith(("data:", "javascript:", "blob:", "cid:")):
             return
-        if el is not None:
+        if el is not None and _image_context_junk(el):
+            return  # similar-card / map / logo / avatar / ad / agent photo
+        if el is not None and trust_el_dims:
             try:
                 w, h = int(el.get("width") or 0), int(el.get("height") or 0)
-                if (w and w <= 2) or (h and h <= 2) or (0 < w < 50 and 0 < h < 50):
-                    return
-                if w and not width_hint:
-                    width_hint = w
             except Exception:
-                pass
+                w = h = 0
+            url_w, url_h = _image_url_dims(src)
+            known_w = width_hint or url_w
+            # Known-tiny rendered image (<200px either side) with no
+            # larger variant behind it is an icon/map thumbnail. A
+            # gallery thumbnail whose file is actually larger (URL or
+            # srcset declares >=200px) is a real photo and stays.
+            if ((w and w < 200) or (h and h < 200)) \
+                    and not (known_w and known_w >= 200) \
+                    and not (url_h and url_h >= 200) \
+                    and not _image_in_gallery(el):
+                return
+            if w >= 200 and not width_hint:
+                width_hint = w  # display size of a kept gallery thumb
+                # (<200) must not condemn the larger file behind it
         if not base_url and not src.startswith(("http://", "https://", "//")):
             relative_skipped += 1
             return
         full = urljoin(base_url or "", src).split("#")[0]
-        filename = urlparse(full).path.rsplit("/", 1)[-1].lower()
-        if re.search(r"(^|[-_.])(logo|icon|sprite|avatar|placeholder|1x1)([-_.]|$)", filename):
-            return
-        if filename.endswith(".svg"):
+        if _is_junk_image_url(full, width_hint):
             return
         candidates.append((full, width_hint))
 
@@ -1276,14 +1704,19 @@ def _images(soup, base_url, limit=30, extra=None):
         for attr in ("data-large", "data-full", "data-zoom", "data-original",
                      "data-src", "data-lazy-src", "data-lazy", "data-bg", "src"):
             if el.get(attr):
-                add(el.get(attr), el)
+                # data-large/full/zoom/original name the full-size file
+                # behind a thumbnail: the thumbnail's display size must
+                # not condemn it.
+                add(el.get(attr), el,
+                    trust_el_dims=attr not in ("data-large", "data-full",
+                                               "data-zoom", "data-original"))
         for attr in ("srcset", "data-srcset"):
             if el.get(attr):
                 add_srcset(el.get(attr), el)
         # A thumbnail wrapped in a link to the full photo: take the link too.
         parent_a = el.find_parent("a")
         if parent_a and parent_a.get("href") and _looks_like_image_url(parent_a["href"]):
-            add(parent_a["href"], el)
+            add(parent_a["href"], el, trust_el_dims=False)
     for el in soup.find_all("video"):
         if el.get("poster"):
             add(el.get("poster"), el)
@@ -1410,9 +1843,86 @@ def _map_and_floorplan(soup, base_url):
         src = img.get("data-large") or img.get("data-full") or img.get("src") or ""
         if src and re.search(r"floor[\s_-]?plan|layout[\s_-]?plan|نقشہ", label + " " + src, re.I):
             full = urljoin(base_url or "", src)
-            if full.startswith(("http://", "https://")) and full not in floor_plans:
+            if full.startswith(("http://", "https://")) and full not in floor_plans \
+                    and not _is_junk_image_url(full) \
+                    and not _image_context_junk(img):
                 floor_plans.append(full)
     return map_url, coords, floor_plans[:10]
+
+
+def _mismatched_structured_image_urls(sd, fields, priorities=None) -> set:
+    """Photo URLs from structured listing nodes that disagree with the
+    visible header (different price/beds/baths/area): that node is a
+    similar listing, so its photos are not this listing's photos.
+    Only true header-chip values (priority 98) count — a title-derived
+    area must not condemn the listing's own structured photos."""
+    def val(name):
+        if priorities is not None and priorities.get(name, 0) < 98:
+            return None
+        return (fields.get(name) or {}).get("value")
+    header_price, header_beds = val("price_amount"), val("bedrooms")
+    header_baths = val("bathrooms")
+    header_sqft = convert_area(val("area_value"), val("area_unit") or "", "sqft") \
+        if val("area_value") and val("area_unit") else None
+    if not any(v not in (None, "") for v in
+               (header_price, header_beds, header_baths, header_sqft)):
+        return set()
+    bad = set()
+    for blob in (sd.get("jsonld") or [], sd.get("embedded") or [],
+                 sd.get("microdata") or []):
+        for node in _find_listing_nodes(blob):
+            found_n = _walk(node)
+            mismatch = False
+            for v in found_n.get("price", []):
+                amount = None
+                if isinstance(v, dict):
+                    amount = _to_int(_node_get(v, "amount", "value", "price"))
+                elif isinstance(v, (int, float, str)):
+                    pr = rule_parser.parse_price(str(v))
+                    amount = pr["amount"] if pr else _to_int(v)
+                if amount and header_price and abs(amount - header_price) \
+                        / max(amount, header_price) > 0.01:
+                    mismatch = True
+            for keys, header_v in ((("numberofbedrooms", "bedrooms", "beds"),
+                                     header_beds),
+                                    (("numberofbathrooms", "bathrooms", "baths"),
+                                     header_baths)):
+                if header_v in (None, ""):
+                    continue
+                for key in keys:
+                    for v in found_n.get(key, []):
+                        n = _to_int(v.get("value") if isinstance(v, dict) else v)
+                        if n is not None and int(n) != int(header_v):
+                            mismatch = True
+            if header_sqft:
+                for key in ("floorsize", "area", "areasize", "plotarea",
+                            "landarea", "totalarea"):
+                    for v in found_n.get(key, []):
+                        sqft = None
+                        if isinstance(v, dict):
+                            unit = _unit_of(_node_get(v, "unitText", "unitCode", "unit"))
+                            n = _to_int(_node_get(v, "value", "amount"))
+                            if n and unit:
+                                sqft = convert_area(n, unit, "sqft")
+                        elif isinstance(v, str):
+                            a = rule_parser.parse_area(v)
+                            if a:
+                                sqft = convert_area(a["value"], a["unit"], "sqft")
+                        if sqft and abs(sqft - header_sqft) / max(sqft, header_sqft) > 0.01:
+                            mismatch = True
+            if not mismatch:
+                continue
+            for key in ("image", "images", "photo", "photos", "gallery",
+                        "media", "thumbnailurl", "contenturl", "imageurl",
+                        "mainimage", "coverimage", "galleryimages",
+                        "imageurls", "propertyimages"):
+                for v in found_n.get(key, []):
+                    for item in (v if isinstance(v, list) else [v]):
+                        if isinstance(item, dict):
+                            item = item.get("url") or item.get("contentUrl") or ""
+                        if isinstance(item, str) and item:
+                            bad.add(item)
+    return bad
 
 
 class BaseAdapter:
@@ -1427,17 +1937,24 @@ class BaseAdapter:
 
 
 def generic_parse(html, url, adapter="generic", method="url"):
-    soup = _soup(html)
+    soup = _prune_unrelated_sections(_soup(html))
     sd = structured_data(html, url)
     fields, warnings, candidates, priorities = {}, [], {}, {}
+    candidate_priorities = {}
     # Per-field provenance: source says WHERE the value was read from
     # (json-ld / embedded-json / microdata / meta / dom / text / url);
     # the extraction method (url/paste/upload/capture) stays in the
     # extraction metadata, as before.
-    def put(name, value, conf, orig="", priority=50, source_kind="dom"):
+    def put(name, value, conf, orig="", priority=50, source_kind="dom",
+            candidate_priority=None):
         if value in (None, ""):
             return
+        if name in ("agent_name", "agency_name") \
+                and rule_parser.is_junk_party_name(value):
+            return  # "Similar Properties" is a heading, not an agency
         candidates.setdefault(name, []).append(value)
+        candidate_priorities.setdefault(name, []).append(
+            (value, priority if candidate_priority is None else candidate_priority))
         if name not in fields or priority > priorities.get(name, 0) \
                 or (priority == priorities.get(name, 0) and conf > fields[name]["confidence"]):
             fields[name] = field(value, source_kind, url or adapter, conf,
@@ -1445,7 +1962,7 @@ def generic_parse(html, url, adapter="generic", method="url"):
             priorities[name] = priority
 
     def put_area(value, unit, conf, orig="", priority=50, source_kind="dom",
-                 covered=False):
+                 covered=False, candidate_priority=None):
         """Write an area value+unit pair and record a sq-ft candidate so
         conflict detection compares like with like (10 marla == 5445 sq ft
         is the same area, not a conflict). Covered (built) area is its own
@@ -1453,14 +1970,21 @@ def generic_parse(html, url, adapter="generic", method="url"):
         if value in (None, "") or not unit:
             return
         if covered:
-            put("covered_area", value, conf, orig, priority, source_kind)
-            put("covered_area_unit", unit, conf, orig, priority, source_kind)
+            put("covered_area", value, conf, orig, priority, source_kind,
+                candidate_priority=candidate_priority)
+            put("covered_area_unit", unit, conf, orig, priority, source_kind,
+                candidate_priority=candidate_priority)
             return
         sqft = convert_area(value, unit, "sqft")
         if sqft is not None:
             candidates.setdefault("area_value_sqft", []).append(sqft)
-        put("area_value", value, conf, orig, priority, source_kind)
-        put("area_unit", unit, conf, orig, priority, source_kind)
+            candidate_priorities.setdefault("area_value_sqft", []).append(
+                (sqft, priority if candidate_priority is None
+                 else candidate_priority))
+        put("area_value", value, conf, orig, priority, source_kind,
+            candidate_priority=candidate_priority)
+        put("area_unit", unit, conf, orig, priority, source_kind,
+            candidate_priority=candidate_priority)
 
     # --- structured-data images first, then DOM images ---
     found_by_source = {"json-ld": _walk(sd["jsonld"]),
@@ -1483,8 +2007,187 @@ def generic_parse(html, url, adapter="generic", method="url"):
                         r"\.(html?|php|aspx?|jsp)$", urlparse(item).path, re.I):
                     structured_images.append((item, int(hint) if hint else 0))
     base_url = url or sd.get("base_href") or ""
-    images, relative_skipped = _images(soup, base_url, limit=60, extra=structured_images)
+    if not base_url:
+        for _cand in (sd.get("canonical_url"), sd.get("og_url")):
+            if _cand and _cand.startswith(("http://", "https://")):
+                base_url = _cand
+                break
+    dom_images, relative_skipped = _images(soup, base_url, limit=60)
+    resolved_structured = []
+    for u, h in structured_images:
+        if not isinstance(u, str) or not u.strip() \
+                or u.strip().startswith(("data:", "javascript:", "blob:", "cid:")):
+            continue
+        if not base_url and not u.startswith(("http://", "https://", "//")):
+            relative_skipped += 1
+            continue
+        resolved_structured.append((urljoin(base_url or "", u.strip()).split("#")[0], h))
+    images = _dedupe_image_variants(
+        resolved_structured + [(u, 0) for u in dom_images], limit=60)
     map_url, map_coords, floor_plan_images = _map_and_floorplan(soup, base_url)
+
+    # --- visible listing header (highest priority) ---
+    # The price/spec chips a visitor sees under the title ("PKR 2.75
+    # Crore · 6 Beds · 5 Baths · 5 Marla") are this listing's facts.
+    # They outrank labelled details rows (90), adapter rows (95) and
+    # structured data (86 and below, which may describe a similar
+    # listing), and lower sources disagreeing with them do not create
+    # conflicts (see _conflict_candidates). Only standalone price/chip
+    # shapes in the header region qualify — a labelled "Price:" row in
+    # the details table stays a details row, so a genuine labelled-vs-
+    # structured disagreement still surfaces as a conflict.
+    _all_els = soup.find_all(True)
+    _el_index = {id(el): i for i, el in enumerate(_all_els)}
+    _cutoff = len(_all_els)
+    for _el in _all_els:
+        if _el.name in ("h2", "h3") and re.match(
+                r"(?i)\s*(description|overview|about|details|features|amenities|"
+                r"facilities|location|map|agent|contact|mortgage|calculator)\b",
+                _el.get_text(" ", strip=True)):
+            _cutoff = _el_index[id(_el)]
+            break
+    _scope_ids = set()
+    _h1 = soup.find("h1")
+    if _h1 is not None:
+        _node, _scope_root = _h1.parent, None
+        while _node is not None and getattr(_node, "name", None) not in (
+                None, "[document]", "html", "body"):
+            if len(_node.get_text(" ", strip=True)) > 3000:
+                break
+            _scope_root = _node
+            _node = _node.parent
+        if _scope_root is not None:
+            _scope_ids = {id(e) for e in _scope_root.find_all(True)}
+            _scope_ids.add(id(_scope_root))
+    _HEADER_PRIO = 98
+    for _el in _all_els:
+        if _el.name in ("script", "style", "noscript", "svg", "nav", "footer",
+                        "table", "form", "select", "input", "button", "a"):
+            continue
+        if _el.find_parent(["nav", "footer", "form", "table", "dl"]):
+            continue  # details-table rows are labelled rows, not header chips
+        if _el.get("itemprop"):
+            continue  # microdata is structured data, handled as such
+        if len(_el.find_all(True, limit=26)) > 25:
+            continue  # container, not a chip/price element; descendants
+            # are scanned individually (bounds cost on huge saved pages)
+        _txt = re.sub(r"\s+", " ", _el.get_text(" ", strip=True)).strip()
+        if not _txt or len(_txt) > 90:
+            continue
+        _in_scope = id(_el) in _scope_ids
+        _before = _el_index[id(_el)] < _cutoff
+        _ident = _ident_text(_el)
+        _ctx = _ident
+        _anc = _el.parent
+        for _ in range(4):
+            if _anc is None or getattr(_anc, "name", None) in (None, "[document]"):
+                break
+            _ctx += " " + _ident_text(_anc)
+            _anc = _anc.parent
+        if re.search(r"\b(mortgage|calculator|agent|seller|similar|related|"
+                     r"recommended|sponsored)\b", _ctx):
+            continue
+        _low = _txt.lower()
+        # Price: standalone amount, amount-led price block, price-class
+        # element, or a labelled price inside the header container.
+        _standalone_price = bool(re.fullmatch(
+            r"(?:pkr|rs\.?|₨)?\s*[\d,]+(?:\.\d+)?\s*"
+            r"(?:crore|lakh|lac|cr)?(?:\s*/\s*(?:month|year))?", _low)) and bool(
+            re.search(r"pkr|rs\.?|crore|lakh|lac|\bcr\b", _low))
+        _price_like = _standalone_price or (
+            _el.name != "p" and len(_txt) <= 70 and bool(re.match(
+                r"(?i)(pkr|rs\.?)\s*[\d,]", _txt))) or (
+            "price" in _ident.split() and len(_txt) <= 70 and bool(
+                re.search(r"(?i)pkr|rs\.?|crore|lakh", _txt))) or (
+            _in_scope and bool(re.match(r"(?i)(price|demand|rent)\s*[:\-]", _txt)))
+        if _price_like and (_in_scope or _before or _standalone_price) \
+                and not re.search(r"maintenance|service charge|booking|"
+                                  r"down payment|installment|monthly payment",
+                                  _low):
+            _pr = rule_parser.parse_price(_txt)
+            if _pr and _pr.get("amount"):
+                if _pr.get("per_unit") and _pr["amount"] < 1000000 \
+                        and not re.search(r"crore|lakh", _low):
+                    put("price_per_unit", _pr["per_unit"], 0.9, _txt,
+                        _HEADER_PRIO)
+                else:
+                    put("price_amount", _pr["amount"], 0.97, _txt, _HEADER_PRIO)
+                    if _pr.get("currency"):
+                        put("price_currency", _pr["currency"], 0.97, _txt,
+                            _HEADER_PRIO)
+                    if _pr.get("period"):
+                        put("price_period", _pr["period"], 0.95, _txt,
+                            _HEADER_PRIO)
+                    if _pr.get("per_unit"):
+                        put("price_per_unit", _pr["per_unit"], 0.9, _txt,
+                            _HEADER_PRIO)
+                    if _range_warning(_pr):
+                        warnings.append(_range_warning(_pr))
+        if not (_in_scope or _before):
+            continue
+        # Beds / baths chips: "6 Beds", "Beds: 6", a combined chip row,
+        # an aria-labelled chip, an icon-class chip, or the title itself.
+        _aria = (_el.get("aria-label") or "").strip().lower()
+        # A combined chip row is ONLY chips ("6 Beds 5 Baths 5 Marla"),
+        # never a container that happens to mention beds and baths.
+        _combined_chip = bool(re.fullmatch(
+            r"(?:\d+(?:\+\d+)?\s*(?:beds?|bedrooms?|baths?|bathrooms?|"
+            r"marlas?|kanals?|sq\.?\s*(?:ft|feet|yd|yards?))[\s·|,/]*)+",
+            _low))
+        for _pat, _name in ((r"beds?|bedrooms?", "bedrooms"),
+                            (r"baths?|bathrooms?", "bathrooms")):
+            _n = None
+            _m = re.fullmatch(r"(\d+(?:\+\d+)?)\s*(?:" + _pat + r")", _low) \
+                or re.fullmatch(
+                    r"(?:" + _pat + r")\s*[:\-]?\s*(\d+(?:\+\d+)?)", _low)
+            if _m:
+                _n = sum(int(x) for x in _m.group(1).split("+"))
+            elif _el.name == "h1" or _combined_chip:
+                _m = re.search(r"\b(\d+(?:\+\d+)?)\s*(?:" + _pat + r")\b", _low)
+                if _m:
+                    _n = sum(int(x) for x in _m.group(1).split("+"))
+            elif re.fullmatch(_pat, _aria) and re.fullmatch(r"\d+", _txt):
+                _n = int(_txt)
+            elif re.fullmatch(r"\d+", _txt) and re.search(
+                    r"\b" + _pat.split("|")[0].rstrip("s?") + r"\b", _ident):
+                _n = int(_txt)
+            if _n is not None and 0 < _n <= rule_parser.ROOM_RANGES[_name]:
+                # Title-derived specs rank below structured/details
+                # representations and never create a conflict against
+                # them; the chips themselves are the header.
+                put(_name, _n, 0.97, _txt,
+                    85 if _el.name == "h1" else _HEADER_PRIO,
+                    candidate_priority=70 if _el.name == "h1" else None)
+        # Area chip: "5 Marla" alone, in a combined chip row, aria-
+        # labelled, labelled inside the header container, or in the
+        # title. Covered area is a different field and never this chip.
+        if "covered" not in _low:
+            _area_chip = bool(re.fullmatch(
+                r"[\d,]+(?:\.\d+)?\s*(?:marlas?|kanals?|sq\.?\s*(?:ft|feet|yd|yards?)|"
+                r"square\s+(?:feet|yards?|meters?|metres?)|acres?)", _low))
+            if _area_chip or _combined_chip or _el.name == "h1" \
+                    or _aria == "area" \
+                    or (_in_scope and re.match(r"(?i)area\s*[:\-]", _txt)):
+                _a = rule_parser.parse_area(_txt)
+                if _a:
+                    put_area(_a["value"], _a["unit"], 0.97, _txt,
+                             85 if _el.name == "h1" else _HEADER_PRIO,
+                             candidate_priority=70 if _el.name == "h1" else None)
+    # Structured photos belonging to a node that disagrees with the
+    # header are a similar listing's photos — drop them unless the
+    # same photo is also in this listing's own gallery / og:image.
+    _bad_structured_imgs = _mismatched_structured_image_urls(sd, fields, priorities)
+    if _bad_structured_imgs:
+        _keep_urls = set(dom_images) | set(sd.get("og_images") or [])
+        _bad_resolved = {urljoin(base_url or "", u).split("#")[0]
+                         for u in _bad_structured_imgs}
+        _bad_keys = {_image_variant_key(u) for u in _bad_resolved}
+        _keep_keys = {_image_variant_key(u) for u in _keep_urls}
+        images = [u for u in images
+                  if _image_variant_key(u) not in _bad_keys
+                  or _image_variant_key(u) in _keep_keys]
+        floor_plan_images = [u for u in floor_plan_images
+                             if _image_variant_key(u) not in _bad_keys]
 
     # --- labelled spec rows (strongest source) ---
     extra_specs, branding_extra = [], {"company_names": [], "agent_names": []}
@@ -2035,10 +2738,19 @@ def generic_parse(html, url, adapter="generic", method="url"):
             for sib in head.find_next_siblings():
                 if sib.name in ("h2", "h3", "h4"):
                     break
+                if sib.name == "table":
+                    continue  # a details table is specs, not prose
                 sib_cls = " ".join(sib.get("class") or []).lower()
                 if re.search(r"seller|agent|contact|price|spec|gallery|photo", sib_cls):
                     continue
                 t = sib.get_text(" ", strip=True)
+                # Spec-grid text ("Type House Price … Beds 6 …") under a
+                # "Details" heading is not the description either.
+                if len(re.findall(r"\b(type|price|beds?|baths?|area|purpose|"
+                                  r"location|kitchens?|floors?)\b\s*[:\-]?\s*"
+                                  r"(?=[\dA-Z])", t, re.I)) >= 4 \
+                        and t.count(".") < 2:
+                    continue
                 if t and len(t) > 30:
                     chunks.append(t)
                 if sum(len(c) for c in chunks) > 8000:
@@ -2046,9 +2758,14 @@ def generic_parse(html, url, adapter="generic", method="url"):
             joined = "\n\n".join(chunks).strip()
             # The heading section wins only when it is actually richer;
             # it must never replace a longer structured description.
-            if len(joined) > max(80, len(desc)):
+            # A "Details" heading over a spec table yields nothing here,
+            # so keep looking for the real Description heading after it.
+            _explicit = bool(re.match(
+                r"(?i)\s*(description|overview|about)\b",
+                head.get_text(" ", strip=True)))
+            if len(joined) > max(30 if _explicit else 80, len(desc)):
                 desc = joined
-            break
+                break
 
     # Description in a plain div: many listing pages put the prose in a
     # <div class="description"> or a bare leaf <div> with no <p> and no
@@ -2187,9 +2904,24 @@ def generic_parse(html, url, adapter="generic", method="url"):
         clean = rule_parser.strip_contact_lines(desc)
         if clean:
             put("description_clean", clean[:8000], 0.75, "", 70)
-    # No invented currency/country defaults.
+    # No silent invented currency/country defaults. The one marked
+    # exception: a Crore/Lakh price on a Pakistan-context listing gets
+    # PKR at low confidence with a check warning (friend prompt).
     if "price_amount" in fields and "price_currency" not in fields:
-        warnings.append("A price amount was found but no currency was stated; please add the currency.")
+        _price_orig = str((fields.get("price_amount") or {}).get(
+            "original_text") or "")
+        _pk_context = adapter in ("zameen", "graana", "olx", "ilaan",
+                                  "propertyonline") \
+            or (fields.get("city") or {}).get("value") in rule_parser.CITIES \
+            or (fields.get("area_unit") or {}).get("value") in ("marla", "kanal")
+        if _pk_context and re.search(r"crore|lakh|lac|کروڑ|لاکھ",
+                                     _price_orig + " " + text[:5000], re.I):
+            put("price_currency", "PKR", 0.55, _price_orig, 60)
+            warnings.append(
+                "Currency was not stated with the Crore/Lakh price; PKR has "
+                "been filled in as a check — please confirm it.")
+        else:
+            warnings.append("A price amount was found but no currency was stated; please add the currency.")
     if not images:
         if relative_skipped:
             warnings.append("Photos were found but need the original listing link to download; "
@@ -2201,8 +2933,11 @@ def generic_parse(html, url, adapter="generic", method="url"):
                         "Partial data is shown — please review and fill gaps manually.")
     branding = rule_parser.detect_branding(text)
     for key in ("company_names", "agent_names"):
+        branding[key] = [n for n in branding[key]
+                         if not rule_parser.is_junk_party_name(n)]
         for name in branding_extra[key]:
-            if name not in branding[key]:
+            if name not in branding[key] \
+                    and not rule_parser.is_junk_party_name(name):
                 branding[key].append(name)
     for p in tel_phones:
         if p not in branding["phones"]:
@@ -2242,17 +2977,28 @@ def generic_parse(html, url, adapter="generic", method="url"):
               "previous_branding": branding, "adapter": adapter,
               "adapter_version": ADAPTER_VERSION, "completeness": 0.0,
               "raw_text": text[:30000], "_candidates": candidates,
+              "_candidate_priorities": candidate_priorities,
               "_priorities": priorities}
     return _finalize(result, method, url)
 
 
 def _adapter_put(result, name, value, conf, orig, url):
-    """Adapter writes record candidates so conflicts/completeness stay true."""
+    """Adapter writes record candidates so conflicts/completeness stay
+    true. Priority 95: a labelled details row never overwrites the
+    visible header (98) — previously the last row scanned won, so a
+    similar-listing card at the page foot replaced the header price."""
     if value in (None, ""):
         return
+    if name in ("agent_name", "agency_name") \
+            and rule_parser.is_junk_party_name(value):
+        return
     result.setdefault("_candidates", {}).setdefault(name, []).append(value)
+    result.setdefault("_candidate_priorities", {}).setdefault(name, []).append(
+        (value, 95))
+    if result.setdefault("_priorities", {}).get(name, 0) > 95:
+        return
     result["fields"][name] = field(value, "dom", url, conf, original_text=orig or str(value))
-    result.setdefault("_priorities", {})[name] = 95
+    result["_priorities"][name] = 95
 
 
 class ZameenAdapter(BaseAdapter):
@@ -2262,13 +3008,15 @@ class ZameenAdapter(BaseAdapter):
 
     def parse(self, html, url, method="url"):
         r = generic_parse(html, url, self.name, method)
-        soup = _soup(html)
+        # Same pruning as generic_parse: similar/related/recommended
+        # cards are other listings, never this one's details rows.
+        soup = _prune_unrelated_sections(_soup(html))
         for el in soup.find_all(attrs={"aria-label": True}):
             self._spec(r, el["aria-label"].lower(), el.get_text(" ", strip=True), url)
         for row in soup.find_all(["li", "tr", "div"]):
             txt = row.get_text(" ", strip=True)
-            m = re.match(r"(Type|Price|Location|Baths?|Beds?|Area|Purpose|Kitchens?|Floors?|"
-                         r"Parking|Lounges?|Drawing Rooms?|Servant Rooms?|Agency)\s*[:\-]?\s*(.+)",
+            m = re.match(r"(Type|Price|Location|Baths?|Beds?|Covered Area|Area|Purpose|Kitchens?|Floors?|"
+                         r"Parking|Lounges?|Drawing Rooms?|Servant Rooms?|Agency|Listing ID)\s*[:\-]?\s*(.+)",
                          txt, re.I)
             if m and len(txt) < 200:
                 self._spec(r, m.group(1).lower(), m.group(2), url)
@@ -2302,16 +3050,22 @@ class ZameenAdapter(BaseAdapter):
                 if sqft is not None:
                     r.setdefault("_candidates", {}).setdefault(
                         "area_value_sqft", []).append(sqft)
+                    r.setdefault("_candidate_priorities", {}).setdefault(
+                        "area_value_sqft", []).append((sqft, 95))
                 _adapter_put(r, "area_value", a["value"], 0.95, val, url)
                 _adapter_put(r, "area_unit", a["unit"], 0.95, val, url)
         elif label.startswith("bed"):
-            n = _to_int(normalize_digits(val))
+            # "2+3" per-floor beds total 5, never the first floor's 2.
+            rooms = rule_parser.parse_rooms(f"Bedrooms: {val}")
+            n = rooms.get("bedrooms", (None,))[0] or _to_int(normalize_digits(val))
             if n: _adapter_put(r, "bedrooms", int(n), 0.95, val, url)
         elif label.startswith("bath"):
-            n = _to_int(normalize_digits(val))
+            rooms = rule_parser.parse_rooms(f"Bathrooms: {val}")
+            n = rooms.get("bathrooms", (None,))[0] or _to_int(normalize_digits(val))
             if n: _adapter_put(r, "bathrooms", int(n), 0.95, val, url)
         elif label.startswith("kitchen"):
-            n = _to_int(normalize_digits(val))
+            rooms = rule_parser.parse_rooms(f"Kitchens: {val}")
+            n = rooms.get("kitchens", (None,))[0] or _to_int(normalize_digits(val))
             if n: _adapter_put(r, "kitchens", int(n), 0.95, val, url)
         elif label.startswith("floor"):
             n = _to_int(normalize_digits(val))
@@ -2342,9 +3096,12 @@ class ZameenAdapter(BaseAdapter):
             if len(parts) > 1:
                 _adapter_put(r, "city", parts[-1], 0.9, val, url)
         elif "agency" in label:
+            if rule_parser.is_junk_party_name(val):
+                return
             names = r["previous_branding"].setdefault("company_names", [])
             if val not in names:
                 names.append(val)
+            _adapter_put(r, "agency_name", val, 0.9, val, url)
 
 
 class GraanaAdapter(ZameenAdapter):
@@ -2407,8 +3164,13 @@ def extract_from_url(url: str, progress=lambda pct, msg: None) -> dict:
         result = adapter.parse(html, final, method="url")
         # AMP variant the page publishes sometimes carries cleaner data.
         amp = _amp_variant(html, final)
-        if amp and amp != final and not policy_blocked(amp) and robots_allowed(amp):
+        if amp and amp != final and not policy_blocked(amp):
             try:
+                # robots_allowed can raise SSRFError (AMP host/redirect
+                # resolving private): that must not sink an extraction
+                # that already succeeded from the main page.
+                if not robots_allowed(amp):
+                    raise _blocked("robots")
                 amp_html, amp_final = fetch_url(amp)
                 result = merge_results(result, adapter.parse(amp_html, amp_final, method="url"))
             except Exception:
@@ -2522,21 +3284,20 @@ def extract_from_html(html: str, source_url: str = "", method: str = "paste_html
 
 def _is_junk_embed(ctype: str, location: str, payload: bytes) -> bool:
     """Saved-page embeds that are not listing photos: SVG icons/sprites,
-    logo/icon/avatar/placeholder files, tracking pixels and tiny icons
-    (both dimensions under 100px). Unparseable payloads are kept — the
+    logo/icon/avatar/map/placeholder files, tracking pixels and tiny
+    images (under 200px on either side — a 96x96 icon or map thumbnail
+    is never a listing photo). Unparseable payloads are kept here — the
     image pipeline validates them downstream and reports failures."""
     if "svg" in (ctype or ""):
         return True
-    filename = urlparse(location or "").path.rsplit("/", 1)[-1].lower()
-    if re.search(r"(^|[-_.])(logo|icon|sprite|avatar|favicon|placeholder|1x1)([-_.]|$)",
-                 filename):
+    if location and _is_junk_image_url(location):
         return True
     try:
         from PIL import Image
         import io as _io
         with Image.open(_io.BytesIO(payload)) as img:
             w, h = img.size
-        if w <= 2 or h <= 2 or (w < 100 and h < 100):
+        if w < 200 or h < 200:
             return True
     except Exception:
         pass
@@ -2612,7 +3373,14 @@ def ocr_image_bytes(data: bytes) -> str:
         from PIL import Image
         import io as _io
         img = Image.open(_io.BytesIO(data)); img.verify()
-        img = Image.open(_io.BytesIO(data)).convert("RGB")
+        img = Image.open(_io.BytesIO(data))
+        if img.width * img.height > 60_000_000:
+            raise FetchError("That screenshot is too large to read safely.",
+                             "Use a smaller screenshot, or paste the listing text instead.",
+                             code="too_large")
+        img = img.convert("RGB")
+    except FetchError:
+        raise
     except Exception:
         raise FetchError("That file is not a readable screenshot image (PNG, JPEG or WebP).",
                          "Upload a screenshot of the listing, or paste its text instead.",
@@ -2621,9 +3389,9 @@ def ocr_image_bytes(data: bytes) -> str:
     try:
         import pytesseract
         try:
-            text = pytesseract.image_to_string(img, lang="eng+urd")
+            text = pytesseract.image_to_string(img, lang="eng+urd", timeout=90)
         except Exception:
-            text = pytesseract.image_to_string(img, lang="eng")
+            text = pytesseract.image_to_string(img, lang="eng", timeout=90)
     except ImportError:
         text = _tesseract_cli(img)
     text = (text or "").strip()
