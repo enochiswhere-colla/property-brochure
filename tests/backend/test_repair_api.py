@@ -182,7 +182,9 @@ def test_mhtml_upload_embedded_photo(client, org_a):
     import base64
     from PIL import Image
     buf = io.BytesIO()
-    Image.new("RGB", (120, 90), (200, 180, 160)).save(buf, "JPEG")
+    # Realistic gallery-photo size: <200px embeds are icons/junk and are
+    # now filtered out of saved-page imports (2026-12-26 capture fix).
+    Image.new("RGB", (800, 600), (200, 180, 160)).save(buf, "JPEG")
     img = base64.b64encode(buf.getvalue()).decode()
     mhtml = (
         "MIME-Version: 1.0\nContent-Type: multipart/related; boundary=\"B\"\n\n"

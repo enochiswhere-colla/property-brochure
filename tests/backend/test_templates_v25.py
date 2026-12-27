@@ -124,19 +124,26 @@ def test_gradient_in_every_style_and_approved_recipes():
         css = (ROOT / f"templates/{t['id']}.css").read_text()
         assert "linear-gradient" in css, t["id"]
         assert "linear-gradient" in t["gradient"], t["id"]
-    # v2.6 owner correction: professional brown/black family, no cartoon
-    # green/yellow/teal/pink/violet palettes anywhere in catalogue or CSS.
+    # 2026-12-27 owner direction (supersedes v2.6/v2.7 dark-only):
+    # 15 visually distinct colours including light designs -- not all
+    # dark brown/black. Bold Poster keeps its bronze identity; Neo
+    # Brutalist is now a light design with a bold amber gradient.
     assert "#8c5a2b" in B.get_template("bold-poster")["gradient"]
     assert "#33200f" in B.get_template("bold-poster")["gradient"]
-    neo = B.get_template("neo-brutalist")["gradient"]
-    assert "#17130f" in neo and "#2b2118" in neo and "#3a2817" in neo
-    cartoon = ["#0f766e", "#2563eb", "#7c3aed", "#db2777", "#22d3ee",
-               "#ec4899", "#581c87", "#064e3b", "#fb923c", "#f59e0b"]
-    for t in B.BUILTIN_TEMPLATES:
-        css = (ROOT / f"templates/{t['id']}.css").read_text().lower()
-        blob = css + json.dumps(t).lower()
-        for hexv in cartoon:
-            assert hexv not in blob, (t["id"], hexv)
+    neo_t = B.get_template("neo-brutalist")
+    neo = neo_t["gradient"]
+    assert "linear-gradient" in neo
+    assert _luminance(neo_t["paper"]) > 0.8, neo_t["paper"]  # light design
+    assert B.contrast_ratio(neo_t["ink"], neo_t["paper"]) >= 4.5
+    # Distinctness: papers and gradients are not one dark family.
+    papers = [t["paper"].lower() for t in B.BUILTIN_TEMPLATES]
+    assert len(set(papers)) >= 12, papers
+    gradients = [t["gradient"].lower() for t in B.BUILTIN_TEMPLATES]
+    assert len(set(gradients)) >= 12, gradients
+    light = [t for t in B.BUILTIN_TEMPLATES if _luminance(t["paper"]) > 0.45]
+    dark = [t for t in B.BUILTIN_TEMPLATES if _luminance(t["paper"]) < 0.06]
+    assert len(light) >= 5, [t["id"] for t in light]
+    assert len(dark) >= 3, [t["id"] for t in dark]
 
 
 def _luminance(hexv):
@@ -147,18 +154,31 @@ def _luminance(hexv):
 
 
 def test_no_mostly_white_template_backgrounds():
-    # v2.7 owner correction: every style is a dark blackish/brownish
-    # gradient design; cream only as text/accent, never dominant page bg.
+    # 2026-12-27 owner direction (supersedes v2.7 dark-only): distinct
+    # colours including light/white designs are wanted. What still must
+    # hold for every style: ink/paper contrast >= 4.5, a real gradient
+    # page background (design visible, not a blank mostly-white sheet
+    # with no design), zero tilted text, and a mix of light and dark.
+    light = dark = 0
     for t in B.BUILTIN_TEMPLATES:
-        assert _luminance(t["paper"]) < 0.06, (t["id"], t["paper"])
-        assert _luminance(t["ink"]) > 0.55, (t["id"], t["ink"])
+        assert B.contrast_ratio(t["ink"], t["paper"]) >= 4.5, t["id"]
+        if _luminance(t["paper"]) > 0.45:
+            light += 1
+            assert _luminance(t["ink"]) < 0.2, (t["id"], t["ink"])
+        elif _luminance(t["paper"]) < 0.06:
+            dark += 1
+            assert _luminance(t["ink"]) > 0.55, (t["id"], t["ink"])
         css = (ROOT / f"templates/{t['id']}.css").read_text()
+        assert "rotate" not in css.lower(), t["id"]  # zero tilted text
         page_rules = re.findall(r"\.brochure \.page\{background:([^}]+)\}", css)
         page_rules += re.findall(r"\.brochure \.page\.struct-poster\{background:([^}]+)\}", css)
         assert page_rules, t["id"]
-        for rule in page_rules:
-            for stop in re.findall(r"#[0-9a-fA-F]{6}", rule.split(";")[0]):
-                assert _luminance(stop) < 0.12, (t["id"], stop, rule[:80])
+        # Design visible: the theme carries a real gradient (page bg
+        # itself may be the solid paper colour on light designs).
+        assert "linear-gradient" in css, t["id"]
+    assert light >= 5 and dark >= 3, (light, dark)
+    papers = [t["paper"].lower() for t in B.BUILTIN_TEMPLATES]
+    assert len(set(papers)) >= 12, papers
 
 
 def test_no_raster_grain_overlay_inflating_pdfs():

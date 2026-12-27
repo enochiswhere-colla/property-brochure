@@ -170,21 +170,36 @@ class _FakeResp:
     def json(self):
         return self._payload
 
+    def iter_bytes(self):
+        import json as _json
+        yield _json.dumps(self._payload).encode()
+
 
 @pytest.fixture()
 def ai_calls(monkeypatch):
     calls = []
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        calls.append({"url": url, "headers": headers or {}, "json": json})
+    def fake_stream(method, url, headers=None, json=None, timeout=None,
+                    trust_env=None):
+        # AI host bug: proxy env must never route an org-chosen host.
+        assert trust_env is False, trust_env
+        calls.append({"url": url, "headers": headers or {}, "json": json,
+                      "method": method, "trust_env": trust_env})
         if url.endswith("/api/generate"):
-            return _FakeResp({"response": "A house in Lahore."})
-        if url.endswith("/chat/completions"):
-            return _FakeResp({"choices": [{"message": {
+            resp = _FakeResp({"response": "A house in Lahore."})
+        elif url.endswith("/chat/completions"):
+            resp = _FakeResp({"choices": [{"message": {
                 "content": "A house in Lahore."}}]})
-        return _FakeResp([{"generated_text": "A house in Lahore."}])
+        else:
+            resp = _FakeResp([{"generated_text": "A house in Lahore."}])
+        from contextlib import contextmanager
 
-    monkeypatch.setattr(ai_mod.httpx, "post", fake_post)
+        @contextmanager
+        def _cm():
+            yield resp
+        return _cm()
+
+    monkeypatch.setattr(ai_mod.httpx, "stream", fake_stream)
     monkeypatch.setenv("BROCHURE_AI_API_KEY", "global-secret-key")
     import app.extraction as extraction
     monkeypatch.setattr(extraction, "validate_url", lambda u: u)

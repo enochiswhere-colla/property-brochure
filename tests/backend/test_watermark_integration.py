@@ -201,7 +201,15 @@ def test_diagonal_text_auto_cleaned(client, org_a):
     assert st["cleaned_url"], "a cleaned candidate must exist"
     if st["status"] == "flagged":  # accept the candidate like a user would
         r = client.post(f"/api/images/{im['id']}/use-cleaned", headers=headers)
-        assert r.json()["status"] == "cleaned"
+        if r.status_code == 409:
+            # 2026-12-27 damaged gate: a candidate that damaged the
+            # photo is not usable and must stay flagged, never chosen.
+            assert r.json()["code"] == "damaged_not_usable", r.text
+            st2 = client.get(f"/api/images/{im['id']}/clean-status",
+                             headers=headers).json()
+            assert st2["status"] == "flagged", st2
+        else:
+            assert r.json()["status"] == "cleaned"
 
 
 def test_clean_image_untouched(client, org_a):

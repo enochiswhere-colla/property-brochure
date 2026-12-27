@@ -32,9 +32,15 @@ def test_currency_only_when_stated():
     assert parse_price("$500,000")["currency"] == "USD"
     assert parse_price("AED 1,200,000")["amount"] == 1200000
     assert parse_price("£450,000")["currency"] == "GBP"
+    # Friend prompt 2026-12-26: Crore/Lakh on a Pakistan-context
+    # listing fills PKR as a marked, low-confidence check — never
+    # silently, and parse_price itself still invents nothing.
     r = parse_text("House for sale in Lahore, 2 crore, 3 bedrooms")
-    assert "price_currency" not in r["fields"]
-    assert any("currency" in w for w in r["warnings"])
+    cur = r["fields"]["price_currency"]
+    assert cur["value"] == "PKR" and cur["confidence"] <= 0.6
+    assert cur["verified_by_user"] is False
+    assert any("PKR has been filled in as a check" in w
+               for w in r["warnings"])
 
 
 def test_format_money_never_assumes_pkr():

@@ -87,7 +87,10 @@ def main() -> int:
                 im.resize((560, 792)).quantize(colors=192).save(out, optimize=True)
                 if shots_dir:
                     im.save(shots_dir / f"cover-{tid}.png")
-            good = out.exists() and out.stat().st_size > 5000
+            # A stale thumbnail from an earlier run must never mask
+            # a failed render: require a fresh file from this run.
+            good = bool(first and first.exists()
+                        and out.exists() and out.stat().st_size > 5000)
             print(("OK  " if good else "FAIL"), tid, out.stat().st_size if out.exists() else 0)
             ok = ok and good
     return 0 if ok else 1
